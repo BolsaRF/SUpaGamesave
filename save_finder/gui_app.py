@@ -51,16 +51,44 @@ except Exception:  # pragma: no cover
 if ctk_base_class is not None:
     _ctk_update_dimensions_event = getattr(ctk_base_class.CTkBaseClass, "_update_dimensions_event", None)
     if _ctk_update_dimensions_event is not None:
+        # Re-entrancy guard: CustomTkinter's _update_dimensions_event fires
+        # a _draw(), which can resize/reconfigure child frames while the
+        # parent's event is still running. Those child <Configure> events
+        # re-enter _update_dimensions_event recursively, and with many
+        # nested rounded CTkFrames (e.g. the "Detected Save Locations"
+        # panel right after a scan) this recurses until Python's recursion
+        # limit is hit — surfacing as "Exception in Tkinter callback" and
+        # freezing the UI. Guarding on a per-widget flag short-circuits the
+        # nested call instead of only catching the crash after the fact.
+        import threading as _theading
+
+        _ctk_dimension_locks = _theading.local()
+
         def _safe_ctk_update_dimensions_event(self, event=None):
             try:
-                return _ctk_update_dimensions_event(self, event)
-            except RecursionError:
+                if getattr(_ctk_dimension_locks, "in_draw", False):
+                    return None
+                _ctk_dimension_locks.in_draw = True
+                try:
+                    return _ctk_update_dimensions_event(self, event)
+                finally:
+                    _ctk_dimension_locks.in_draw = False
+            except Exception:
                 return None
 
         try:
             ctk_base_class.CTkBaseClass._update_dimensions_event = _safe_ctk_update_dimensions_event
         except Exception:
             pass
+
+# Safety net: a large results list ("Detected Save Locations") can still
+# require deep widget nesting. Raise the recursion ceiling so legitimate
+# deep nesting doesn't trip the default ~1000-frame limit while the
+# re-entrancy guard above prevents the infinite redraw loop itself.
+try:
+    sys.setrecursionlimit(10000)
+except Exception:
+    pass
 
 # ---- Import extracted backends/utilities (new package) ----
 
@@ -1114,6 +1142,28 @@ class SaveFinderApp(ctk.CTk):
         self._save_app_setting(APP_SETTINGS_TEMP_DIR, "")
         self._append_log_text("\n[INFO] Temp folder reset to system default.\n")
 
+    def _active_temp_dir(self) -> str | None:
+        """Return a usable scratch/backup temp directory, or None to fall
+        back to the system default.
+
+        self.temp_dir is loaded from saved settings at startup and can point
+        to a folder that no longer exists (e.g. a USB drive got unplugged, or
+        the user deleted the chosen path). Passing that stale path to
+        tempfile.TemporaryDirectory raises WinError 3 ("system cannot find
+        the path specified"), which broke cloud/local backups. We therefore
+        (re)create the folder if possible, and otherwise return None so the
+        caller falls back to the OS temp folder.
+        """
+        td = self.temp_dir
+        if not td:
+            return None
+        try:
+            os.makedirs(td, exist_ok=True)
+            return td
+        except Exception:
+            self._append_log_text(f"\n[WARN] Temp folder not usable ('{td}'). Falling back to system default.\n")
+            return None
+
     # -------- auto backup (event-driven via watchdog) --------
     def _watchdog_available(self) -> bool:
         return Observer is not None
@@ -1637,7 +1687,7 @@ class SaveFinderApp(ctk.CTk):
                 "content_hash": content_hash,
             }
 
-            with tempfile.TemporaryDirectory(prefix="savefinder_backup_", dir=self.temp_dir or None) as tmp:
+            with tempfile.TemporaryDirectory(prefix="savefinder_backup_", dir=self._active_temp_dir()) as tmp:
                 zip_path = os.path.join(tmp, "backup.zip")
                 _create_zip_with_manifest(zip_path=zip_path, manifest=sha_manifest, folder_to_backup=root_path, log_callback=log_worker)
 
@@ -1788,9 +1838,9 @@ class SaveFinderApp(ctk.CTk):
                 self._backup_to_drive_worker(target_dir, profile_name, save_root, log_worker, skip_cleanup=True)
 
             if self.storage_backend == "drive":
-                result = drive_restore_backup_zip(service, file_id=chosen_file_id, target_dir=target_dir, log_callback=log_worker, temp_dir=self.temp_dir or None)
+                result = drive_restore_backup_zip(service, file_id=chosen_file_id, target_dir=target_dir, log_callback=log_worker, temp_dir=self._active_temp_dir())
             else:
-                result = localfs_restore_backup_zip(chosen_file_id, target_dir, log_callback=log_worker, temp_dir=self.temp_dir or None)
+                result = localfs_restore_backup_zip(chosen_file_id, target_dir, log_callback=log_worker, temp_dir=self._active_temp_dir())
 
             stats = result.get("stats", {})
             log_worker(
@@ -1925,9 +1975,9 @@ class SaveFinderApp(ctk.CTk):
                         return
                     creds = drive_get_credentials(log_callback=None)
                     service = drive_get_service(creds, log_callback=None)
-                    result = drive_restore_backup_zip(service, file_id=backup_entry.get("id"), target_dir=target_dir, log_callback=None, temp_dir=self.temp_dir or None)
+                    result = drive_restore_backup_zip(service, file_id=backup_entry.get("id"), target_dir=target_dir, log_callback=None, temp_dir=self._active_temp_dir())
                 else:
-                    result = localfs_restore_backup_zip(str(backup_entry.get("id", "")), target_dir=target_dir, log_callback=None, temp_dir=self.temp_dir or None)
+                    result = localfs_restore_backup_zip(str(backup_entry.get("id", "")), target_dir=target_dir, log_callback=None, temp_dir=self._active_temp_dir())
 
                 stats = result.get("stats", {})
                 self._queue_log("SUCCESS", f"[STORAGE] Restore complete. copied={stats.get('copied')}, skipped={stats.get('skipped')}, total={stats.get('total')}\n")

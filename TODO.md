@@ -1,14 +1,16 @@
-# Fix: Google Drive backend disabled in built version
+# SaveFinder — Fix UI freeze / "Exception in Tkinter callback" on scan
 
-## Root cause
-PyInstaller does not bundle Google's static discovery documents (`drive.v3.json`
-etc.) because they are loaded via `open()` at runtime, not imported. The built
-`SaveFinder/_internal/googleapiclient/discovery_cache/documents/` folder is empty,
-so `build("drive", "v3")` with default `static_discovery=True` cannot find the
-discovery doc and fails.
+Root cause: `RecursionError: maximum recursion depth exceeded` inside
+CustomTkinter's `_update_dimensions_event` → `_draw` → `find_withtag`,
+triggered when many nested rounded `CTkFrame` widgets are added to the
+"Detected Save Locations" panel at once after a scan completes.
 
 ## Steps
-- [x] Add discovery documents to `datas` in `SaveFinder.spec`
-- [x] Add matching `--add-data` flag in `build.bat`
-- [x] Rebuild the app
-- [x] Verify `drive.v3.json` exists in the built output (586 documents bundled)
+- [x] Read relevant files (gui_app.py, results_view.py, scanner.py, logs)
+- [x] Confirm root cause from save_finder.log (RecursionError)
+- [x] Get user approval for plan
+- [ ] Edit `save_finder/gui_app.py`:
+  - [ ] Add re-entrancy guard to `_safe_ctk_update_dimensions_event`
+  - [ ] Broaden except to `Exception`
+  - [ ] Add `sys.setrecursionlimit()` safety net
+- [ ] Verify edits (import / syntax check)

@@ -64,13 +64,40 @@ class ResultsView:
         # the results panel can be dragged narrower/wider (main_paned in
         # gui_app.py), the wrap point needs to track the label's actual
         # current width instead, or long paths clip again at narrow widths.
-        def _on_configure(event, lbl=label):
+        #
+        # IMPORTANT: setting a label's wraplength changes its REQUESTED
+        # size, which fires another <Configure> event on the label itself.
+        # If we bind to the label's own <Configure> and read its width in
+        # the handler, we create a feedback loop: configure -> relayout ->
+        # configure -> ... which storms the event queue and eventually
+        # trips Tcl's "too many nested evaluations (infinite loop?)" in the
+        # root window (and previously overflowed Python's recursion limit).
+        #
+        # The stable approach: these labels are packed with fill="x", so
+        # their actual width is driven by their parent container, not by the
+        # wraplength we set. Bind to the PARENT's <Configure> event instead
+        # and derive the wrap width from the parent's width. The parent's
+        # width is what defines the wrap point, and setting the child's
+        # wraplength cannot change the parent's width, so there is no loop.
+        parent = label.master
+        if parent is None:
+            return
+
+        def _on_parent_configure(event, lbl=label):
             try:
-                lbl.configure(wraplength=max(100, event.width - 4))
+                # event.width is the parent's width; account for the label's
+                # own horizontal padding (10+10) plus a small safety margin.
+                new_wrap = max(100, event.width - 28)
+                try:
+                    if int(lbl.cget("wraplength")) == new_wrap:
+                        return
+                except Exception:
+                    pass
+                lbl.configure(wraplength=new_wrap)
             except Exception:
                 pass
 
-        label.bind("<Configure>", _on_configure)
+        parent.bind("<Configure>", _on_parent_configure, add="+")
 
     def _populate_children(self, children_frame, root_path: str, max_items: int = 200):
         for w in getattr(children_frame, "winfo_children", lambda: [])():
@@ -200,4 +227,3 @@ class ResultsView:
         restore_btn.pack(side="left", padx=(0, 6))
 
         self.app._tree_sections.append(section)
-
