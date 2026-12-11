@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Privacy Policy — SaveFinder</title>
+  <style>
+    :root {
+      --bg: #14161a;
+      --card: #1e2128;
+      --border: #2e333e;
+      --text: #e6e9ef;
+      --muted: #98a0b0;
+      --accent: #2d7ff9;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+    }
+    header {
+      border-bottom: 1px solid var(--border);
+      padding: 18px 24px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      max-width: 860px;
+      margin: 0 auto;
+    }
+    .brand {
+      font-weight: 700;
+      font-size: 18px;
+      color: var(--text);
+      text-decoration: none;
+    }
+    nav a {
+      color: var(--muted);
+      text-decoration: none;
+      margin-left: 20px;
+      font-size: 14px;
+    }
+    nav a:hover { color: var(--text); }
+    main {
+      max-width: 860px;
+      margin: 0 auto;
+      padding: 40px 24px 64px;
+    }
+    h1 {
+      margin: 0 0 6px;
+      font-size: 30px;
+    }
+    .updated {
+      color: var(--muted);
+      font-size: 13px;
+      margin-bottom: 28px;
+    }
+    .section {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 20px 24px;
+      margin-bottom: 16px;
+    }
+    .section h2 {
+      margin: 0 0 10px;
+      font-size: 17px;
+      color: var(--text);
+    }
+    .section p, .section li {
+      color: var(--muted);
+      font-size: 14px;
+    }
+    .section ul {
+      margin: 8px 0 0;
+      padding-left: 20px;
+    }
+    code {
+      background: #14161a;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 1px 6px;
+      color: #d6dbe4;
+      font-size: 13px;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    footer {
+      max-width: 860px;
+      margin: 0 auto;
+      padding: 24px;
+      border-top: 1px solid var(--border);
+      font-size: 13px;
+      color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <a class="brand" href="./">SaveFinder</a>
+    <nav>
+      <a href="./">Home</a>
+      <a href="./privacy.html">Privacy Policy</a>
+      <a href="https://github.com/BolsaRF/SUpaGamesave" target="_blank" rel="noopener">GitHub</a>
+    </nav>
+  </header>
+
+  <main>
+    <h1>Privacy Policy</h1>
+    <div class="updated">Last updated: December 11, 2026</div>
+
+    <div class="section">
+      <h2>1. Overview</h2>
+      <p>
+        <strong>SaveFinder</strong> (Universal Game Save Finder &amp; Backup) is a local desktop application
+        designed to help users locate, back up, and restore their PC game save files. SaveFinder does not operate
+        any central server, does not track users, and does not collect, sell, or share personal data.
+      </p>
+    </div>
+
+    <div class="section">
+      <h2>2. Google User Data Accessed</h2>
+      <p>
+        When you choose Google Drive as your storage backend and authorize SaveFinder via Google OAuth 2.0,
+        SaveFinder requests only the following non-sensitive scope:
+      </p>
+      <ul>
+        <li>
+          <code>https://www.googleapis.com/auth/drive.file</code> — allows SaveFinder to view and manage
+          only the specific files and folders that SaveFinder itself creates in your Google Drive
+          (stored under the <code>SaveFinderBackups</code> folder).
+        </li>
+      </ul>
+      <p>
+        SaveFinder cannot read, modify, or delete any other files in your Google Drive.
+      </p>
+    </div>
+
+    <div class="section">
+      <h2>3. How Data Is Used &amp; Stored</h2>
+      <ul>
+        <li>
+          <strong>Backup &amp; Restore only:</strong> Google Drive access is used solely to upload, list,
+          download, clean up old versions of, and restore your game save ZIP archives at your direction
+          (or via the opt-in auto-backup feature you enable).
+        </li>
+        <li>
+          <strong>Local storage only:</strong> OAuth tokens (<code>token.json</code>), local settings
+          (<code>save_finder.ini</code>), and optional artwork caches are stored strictly on your own computer.
+        </li>
+        <li>
+          <strong>No third-party sharing:</strong> SaveFinder never transmits your Google Drive data,
+          OAuth tokens, or personal information to the developer or any third party.
+        </li>
+      </ul>
+    </div>
+
+    <div class="section">
+      <h2>4. Google API Services User Data Policy (Limited Use)</h2>
+      <p>
+        SaveFinder's use and transfer to any other app of information received from Google APIs will adhere to the
+        <a href="https://developers.google.com/terms/api-services-user-data-policy" target="_blank" rel="noopener">
+          Google API Services User Data Policy
+        </a>, including the Limited Use requirements.
+      </p>
+    </div>
+
+    <div class="section">
+      <h2>5. Revoking Access &amp; Data Deletion</h2>
+      <p>
+        You remain in full control of your data at all times:
+      </p>
+      <ul>
+        <li>
+          You can revoke SaveFinder's access to your Google account at any time from
+          <a href="https://myaccount.google.com/permissions" target="_blank" rel="noopener">
+            Google Account Permissions
+          </a>.
+        </li>
+        <li>
+          You can delete your local <code>token.json</code> file to sign out on your PC, and delete the
+          <code>SaveFinderBackups</code> folder in Google Drive to remove all uploaded backups.
+        </li>
+      </ul>
+    </div>
+
+    <div class="section">
+      <h2>6. Contact</h2>
+      <p>
+        If you have any questions about this Privacy Policy, you can contact the developer at
+        <a href="mailto:rfabio115@gmail.com">rfabio115@gmail.com</a> or open an issue on
+        <a href="https://github.com/BolsaRF/SUpaGamesave" target="_blank" rel="noopener">GitHub</a>.
+      </p>
+    </div>
+  </main>
+
+  <footer>
+    <a href="./">&larr; Back to SaveFinder Home</a>
+  </footer>
+</body>
+</html>

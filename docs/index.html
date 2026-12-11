@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SaveFinder — Universal Game Save Finder &amp; Backup</title>
+  <!-- Paste your Google Search Console verification meta tag below when verifying domain ownership: -->
+  <!-- <meta name="google-site-verification" content="YOUR_VERIFICATION_CODE" /> -->
+  <style>
+    :root {
+      --bg: #14161a;
+      --card: #1e2128;
+      --border: #2e333e;
+      --text: #e6e9ef;
+      --muted: #98a0b0;
+      --accent: #2d7ff9;
+      --accent-hover: #428eff;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+    }
+    header {
+      border-bottom: 1px solid var(--border);
+      padding: 18px 24px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      max-width: 960px;
+      margin: 0 auto;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 18px;
+      color: var(--text);
+      text-decoration: none;
+    }
+    nav a {
+      color: var(--muted);
+      text-decoration: none;
+      margin-left: 20px;
+      font-size: 14px;
+    }
+    nav a:hover { color: var(--text); }
+    main {
+      max-width: 960px;
+      margin: 0 auto;
+      padding: 48px 24px 64px;
+    }
+    .hero {
+      text-align: center;
+      margin-bottom: 48px;
+    }
+    .hero h1 {
+      font-size: 36px;
+      margin: 0 0 12px;
+      letter-spacing: -0.02em;
+    }
+    .hero p {
+      color: var(--muted);
+      font-size: 17px;
+      max-width: 640px;
+      margin: 0 auto 28px;
+    }
+    .cta-row {
+      display: flex;
+      justify-content: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .btn {
+      display: inline-block;
+      padding: 11px 22px;
+      border-radius: 8px;
+      font-weight: 600;
+      font-size: 14px;
+      text-decoration: none;
+      transition: background 0.15s ease;
+    }
+    .btn-primary {
+      background: var(--accent);
+      color: #ffffff;
+    }
+    .btn-primary:hover { background: var(--accent-hover); }
+    .btn-secondary {
+      background: var(--card);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .btn-secondary:hover { border-color: #4b5263; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 16px;
+      margin-bottom: 40px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 20px;
+    }
+    .card h3 {
+      margin: 0 0 8px;
+      font-size: 16px;
+    }
+    .card p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 14px;
+    }
+    .notice {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 20px 24px;
+      font-size: 14px;
+      color: var(--muted);
+    }
+    .notice strong { color: var(--text); }
+    footer {
+      max-width: 960px;
+      margin: 0 auto;
+      padding: 24px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    footer a { color: var(--accent); text-decoration: none; }
+    footer a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <header>
+    <a class="brand" href="./">
+      <span>SaveFinder</span>
+    </a>
+    <nav>
+      <a href="./">Home</a>
+      <a href="./privacy.html">Privacy Policy</a>
+      <a href="https://github.com/BolsaRF/SUpaGamesave" target="_blank" rel="noopener">GitHub</a>
+    </nav>
+  </header>
+
+  <main>
+    <section class="hero">
+      <h1>Universal Game Save Finder &amp; Backup</h1>
+      <p>
+        A lightweight Windows desktop utility that automatically locates your PC game save folders,
+        backs them up to your own Google Drive or local disk with content-hash deduplication,
+        and restores them in one click.
+      </p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="https://github.com/BolsaRF/SUpaGamesave" target="_blank" rel="noopener">View on GitHub</a>
+        <a class="btn btn-secondary" href="./privacy.html">Read Privacy Policy</a>
+      </div>
+    </section>
+
+    <section class="grid">
+      <div class="card">
+        <h3>Smart Save Discovery</h3>
+        <p>
+          Combines the community Ludusavi save-path manifest with portable, emulator, and heuristic scanning
+          to locate saves across Steam, GOG, Epic, and standalone PC games.
+        </p>
+      </div>
+      <div class="card">
+        <h3>Private Google Drive &amp; Local Sync</h3>
+        <p>
+          Uploads deduplicated ZIP archives directly from your PC to your own Google Drive
+          <code>SaveFinderBackups</code> folder using the narrow <code>drive.file</code> scope.
+        </p>
+      </div>
+      <div class="card">
+        <h3>Event-Driven Auto-Backup</h3>
+        <p>
+          Watches your managed save folders in the background, backs up automatically when saves change,
+          and takes a safety snapshot before every restore.
+        </p>
+      </div>
+    </section>
+
+    <section class="notice">
+      <strong>How SaveFinder uses Google Drive:</strong>
+      SaveFinder is a local desktop application with no external backend server. When you sign in with Google,
+      SaveFinder requests only the <code>https://www.googleapis.com/auth/drive.file</code> scope so it can create,
+      list, download, and manage backup archives exclusively inside its own <code>SaveFinderBackups</code> folder.
+      Your files and credentials never leave your machine except to communicate directly with Google Drive APIs.
+      See our <a href="./privacy.html" style="color: var(--accent);">Privacy Policy</a> for full details.
+    </section>
+  </main>
+
+  <footer>
+    <span>SaveFinder — Open-Source Desktop Save Backup Tool</span>
+    <span>
+      <a href="./privacy.html">Privacy Policy</a> &nbsp;&middot;&nbsp;
+      <a href="https://github.com/BolsaRF/SUpaGamesave" target="_blank" rel="noopener">Source Code</a>
+    </span>
+  </footer>
+</body>
+</html>
