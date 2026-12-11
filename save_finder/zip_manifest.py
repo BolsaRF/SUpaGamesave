@@ -69,27 +69,55 @@ def create_zip_with_manifest(zip_path: str, manifest: dict, folder_to_backup: st
 
 
 def extract_zip_contents(zip_path: str, extract_dir: str, log_callback=None) -> str:
-    """Extract zip into extract_dir and return path to manifest.json."""
+    """Extract zip into extract_dir (with Zip Slip protection) and return path to manifest.json."""
     if log_callback:
         log_callback(f"[ZIP] Extracting zip: {zip_path}\n")
 
     safe_makedirs(extract_dir)
+    abs_extract_dir = os.path.abspath(extract_dir)
     with zipfile.ZipFile(zip_path, "r") as zf:
-        zf.extractall(extract_dir)
+        for member in zf.infolist():
+            member_target = os.path.abspath(os.path.join(abs_extract_dir, member.filename))
+            if os.path.commonpath([abs_extract_dir, member_target]) != abs_extract_dir:
+                raise ValueError(f"Unsafe zip member path blocked: {member.filename}")
+        zf.extractall(abs_extract_dir)
 
-    return os.path.join(extract_dir, GOOGLE_DRIVE_MANIFEST_NAME)
+    return os.path.join(abs_extract_dir, GOOGLE_DRIVE_MANIFEST_NAME)
 
 
-def copy_contents_into_target(zip_extract_dir: str, target_dir: str, log_callback=None) -> dict:
+def _clear_directory_contents(target_dir: str):
+    """Remove all files and subdirectories inside target_dir without deleting target_dir itself."""
+    if not os.path.isdir(target_dir):
+        return
+    for entry in os.listdir(target_dir):
+        full_path = os.path.join(target_dir, entry)
+        if os.path.isdir(full_path) and not os.path.islink(full_path):
+            shutil.rmtree(full_path)
+        else:
+            os.remove(full_path)
+
+
+def copy_contents_into_target(
+    zip_extract_dir: str,
+    target_dir: str,
+    log_callback=None,
+    clean_target: bool = False,
+) -> dict:
     """Copy contents/* into target_dir, overwriting any existing files.
 
-    Restoring is meant to replace the current save state with the backup's,
-    so this always overwrites — callers wanting a safety net should back up
+    When clean_target=True, existing files/subfolders in target_dir are
+    removed first so extra files created after the backup don't remain mixed
+    with the restored save state. Callers wanting a safety net should back up
     target_dir before calling this (see SaveFinderApp's restore workers).
     """
     contents_dir = os.path.join(zip_extract_dir, "contents")
     if not os.path.exists(contents_dir):
         raise FileNotFoundError(f"Missing contents directory inside extracted zip: {contents_dir}")
+
+    if clean_target and os.path.isdir(target_dir):
+        if log_callback:
+            log_callback(f"[RESTORE] Cleaning target directory before restore: {target_dir}\n")
+        _clear_directory_contents(target_dir)
 
     copied = 0
     skipped = 0
@@ -114,7 +142,13 @@ def copy_contents_into_target(zip_extract_dir: str, target_dir: str, log_callbac
     return {"copied": copied, "skipped": skipped, "total": total}
 
 
-def restore_zip_to_target(zip_path: str, target_dir: str, log_callback=None, temp_dir: str | None = None) -> dict:
+def restore_zip_to_target(
+    zip_path: str,
+    target_dir: str,
+    log_callback=None,
+    temp_dir: str | None = None,
+    clean_target: bool = False,
+) -> dict:
     """Convenience helper for local restore."""
     if log_callback:
         log_callback("[RESTORE] Starting local restore...\n")
@@ -135,6 +169,11 @@ def restore_zip_to_target(zip_path: str, target_dir: str, log_callback=None, tem
         final_target = os.path.abspath(final_target)
         safe_makedirs(final_target)
 
-        stats = copy_contents_into_target(tmp, final_target, log_callback=log_callback)
+        stats = copy_contents_into_target(
+            tmp,
+            final_target,
+            log_callback=log_callback,
+            clean_target=clean_target,
+        )
         return {"manifest": manifest, "target": final_target, "stats": stats}
 

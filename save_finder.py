@@ -42,4 +42,4 @@ def _load_package() -> None:
 
 if __name__ == "__main__":
     _load_package()
-    runpy.run_module("save_finder.gui_app", run_name="__main__")
+    runpy.run_module("save_finder.qt_ui.main_window", run_name="__main__")

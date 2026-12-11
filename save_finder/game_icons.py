@@ -1,0 +1,260 @@
+"""Fetch and locally cache real Steam game thumbnails for profile list icons.
+
+Zero extra dependencies (uses urllib.request + Steam's public storesearch API).
+Caches thumbnails under `<app_dir>/icon_cache/` so they load instantly and work
+completely offline after the first fetch.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+import urllib.parse
+import urllib.request
+
+from .app_config import get_app_dir
+
+_CACHE_DIR_NAME = "icon_cache"
+_INDEX_FILE_NAME = "index.json"
+_MISS_TTL_SECONDS = 7 * 86400  # retry misses after 7 days
+
+
+def _cache_dir() -> str:
+    return os.path.join(get_app_dir(), _CACHE_DIR_NAME)
+
+
+def _index_path() -> str:
+    return os.path.join(_cache_dir(), _INDEX_FILE_NAME)
+
+
+def clean_profile_name_for_search(name: str) -> str:
+    """Turn a profile/folder name into a clean Steam search query.
+
+    Examples:
+        'Grounded.2.v0.4.2.1.Early.Access' -> 'Grounded 2'
+        'TheOuterWorlds2'                  -> 'The Outer Worlds 2'
+        'Aether.and.Iron'                  -> 'Aether and Iron'
+        'Kaiju.Princess.2'                 -> 'Kaiju Princess 2'
+    """
+    s = (name or "").strip()
+    if not s:
+        return ""
+    # Strip version / release tags
+    s = re.sub(
+        r"(?i)[._\s-]+(v\d+(?:\.\d+)*|build|update|patch|early[._\s-]*access|repack|p2p|goty|deluxe|edition).*$",
+        "",
+        s,
+    )
+    # Replace dots/underscores with spaces
+    s = re.sub(r"[._]+", " ", s)
+    # Split CamelCase & word-number boundaries (e.g. TheOuterWorlds2 -> The Outer Worlds 2)
+    s = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", s)
+    s = re.sub(r"(?<=[A-Za-z])(?=\d)", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def _norm_key(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", (name or "").lower())
+
+
+def _load_index() -> dict:
+    try:
+        with open(_index_path(), "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_index(index: dict):
+    try:
+        os.makedirs(_cache_dir(), exist_ok=True)
+        with open(_index_path(), "w", encoding="utf-8") as f:
+            json.dump(index, f, indent=2)
+    except Exception:
+        pass
+
+
+def get_cached_icon_path(profile_name: str) -> str | None:
+    """Return local cached image path if already downloaded at header/custom quality, else None."""
+    key = _norm_key(profile_name)
+    if not key:
+        return None
+    entry = _load_index().get(key)
+    if not isinstance(entry, dict):
+        return None
+    # Allow older tiny_image entries (without quality=='header' or custom) to upgrade once
+    if not entry.get("custom") and entry.get("quality") != "header":
+        return None
+    fname = entry.get("file")
+    if fname:
+        full = os.path.join(_cache_dir(), fname)
+        if os.path.isfile(full):
+            return full
+    return None
+
+
+def set_custom_profile_icon(profile_name: str, source_image_path: str) -> str:
+    """Copy a user-selected image into icon_cache and bind it to profile_name."""
+    import shutil
+
+    key = _norm_key(profile_name)
+    if not key:
+        raise ValueError("Invalid profile name")
+    if not os.path.isfile(source_image_path):
+        raise FileNotFoundError(source_image_path)
+
+    ext = os.path.splitext(source_image_path)[1].lower() or ".png"
+    if ext not in (".png", ".jpg", ".jpeg", ".webp", ".bmp"):
+        ext = ".png"
+
+    os.makedirs(_cache_dir(), exist_ok=True)
+    fname = f"custom_{key}{ext}"
+    dest = os.path.join(_cache_dir(), fname)
+    shutil.copy2(source_image_path, dest)
+
+    index = _load_index()
+    index[key] = {"custom": True, "quality": "custom", "file": fname, "ts": time.time()}
+    _save_index(index)
+    return dest
+
+
+def save_custom_profile_icon_bytes(profile_name: str, img_bytes: bytes, ext: str = ".png") -> str:
+    """Save raw image bytes into icon_cache as a custom icon for profile_name."""
+    key = _norm_key(profile_name)
+    if not key:
+        raise ValueError("Invalid profile name")
+    if not img_bytes:
+        raise ValueError("Empty image data")
+    ext = ext.lower() if ext.startswith(".") else f".{ext.lower()}"
+    if ext not in (".png", ".jpg", ".jpeg", ".webp", ".bmp"):
+        ext = ".png"
+
+    os.makedirs(_cache_dir(), exist_ok=True)
+    fname = f"custom_{key}{ext}"
+    dest = os.path.join(_cache_dir(), fname)
+    with open(dest, "wb") as fh:
+        fh.write(img_bytes)
+
+    index = _load_index()
+    index[key] = {"custom": True, "quality": "custom", "file": fname, "ts": time.time()}
+    _save_index(index)
+    return dest
+
+
+def search_steam_covers(query: str, timeout: int = 6, max_results: int = 8) -> list[dict]:
+    """Search Steam Store and return candidate games with header image URLs."""
+    q = (query or "").strip()
+    if not q:
+        return []
+    url = (
+        "https://store.steampowered.com/api/storesearch/?"
+        + urllib.parse.urlencode({"term": q, "l": "english", "cc": "US"})
+    )
+    req = urllib.request.Request(url, headers={"User-Agent": "SaveFinder/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+
+    results: list[dict] = []
+    for item in (data.get("items") or [])[:max_results]:
+        app_id = str(item.get("id") or "")
+        name = str(item.get("name") or "")
+        if not app_id:
+            continue
+        results.append(
+            {
+                "id": app_id,
+                "name": name,
+                "header_url": f"https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{app_id}/header.jpg",
+                "tiny_url": str(item.get("tiny_image") or ""),
+            }
+        )
+    return results
+
+
+def fetch_profile_icon(profile_name: str, timeout: int = 5) -> str | None:
+    """Return cached icon path, or fetch crisp header.jpg from Steam and cache it.
+
+    Returns None gracefully when offline or if no Steam match is found.
+    """
+    key = _norm_key(profile_name)
+    if not key:
+        return None
+
+    index = _load_index()
+    entry = index.get(key)
+    existing_fallback: str | None = None
+    if isinstance(entry, dict):
+        fname = entry.get("file")
+        if fname:
+            full = os.path.join(_cache_dir(), fname)
+            if os.path.isfile(full):
+                if entry.get("custom") or entry.get("quality") == "header":
+                    return full
+                existing_fallback = full
+        if entry.get("miss") and (time.time() - float(entry.get("ts", 0))) < _MISS_TTL_SECONDS:
+            return None
+
+    query = clean_profile_name_for_search(profile_name)
+    if not query:
+        return existing_fallback
+
+    try:
+        url = (
+            "https://store.steampowered.com/api/storesearch/?"
+            + urllib.parse.urlencode({"term": query, "l": "english", "cc": "US"})
+        )
+        req = urllib.request.Request(url, headers={"User-Agent": "SaveFinder/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+
+        items = data.get("items") or []
+        if not items:
+            if not existing_fallback:
+                index[key] = {"miss": True, "ts": time.time()}
+                _save_index(index)
+            return existing_fallback
+
+        best = items[0]
+        app_id = str(best.get("id") or "")
+        candidate_urls: list[tuple[str, str]] = []
+        if app_id:
+            candidate_urls.append(
+                (f"https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{app_id}/header.jpg", "header")
+            )
+        if best.get("tiny_image"):
+            candidate_urls.append((best["tiny_image"], "tiny"))
+
+        img_bytes = b""
+        chosen_url = ""
+        chosen_quality = "header"
+        for img_url, quality in candidate_urls:
+            try:
+                img_req = urllib.request.Request(img_url, headers={"User-Agent": "SaveFinder/1.0"})
+                with urllib.request.urlopen(img_req, timeout=timeout) as img_resp:
+                    img_bytes = img_resp.read()
+                if img_bytes:
+                    chosen_url = img_url
+                    chosen_quality = quality
+                    break
+            except Exception:
+                continue
+
+        if not img_bytes:
+            return existing_fallback
+
+        os.makedirs(_cache_dir(), exist_ok=True)
+        ext = ".png" if ".png" in chosen_url.lower() else ".jpg"
+        fname = f"{app_id or key}_header{ext}" if chosen_quality == "header" else f"{app_id or key}{ext}"
+        dest = os.path.join(_cache_dir(), fname)
+        with open(dest, "wb") as fh:
+            fh.write(img_bytes)
+
+        index[key] = {"appid": app_id, "file": fname, "quality": chosen_quality, "ts": time.time()}
+        _save_index(index)
+        return dest
+    except Exception:
+        # Network/offline error: keep any existing cached icon and retry when online.
+        return existing_fallback

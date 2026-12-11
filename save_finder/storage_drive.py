@@ -11,23 +11,45 @@ import re
 import shutil
 import sys
 import tempfile
+import threading
 import urllib.error
 import urllib.request
+import warnings
 
 from datetime import datetime
 
 # Optional cloud dependencies (Google Drive). The app can run without them.
 try:
+    warnings.filterwarnings(
+        "ignore",
+        category=FutureWarning,
+        module=r"google\.api_core\._python_version_support",
+    )
     from googleapiclient.discovery import build
     from googleapiclient.http import MediaFileUpload
     from googleapiclient.http import MediaIoBaseDownload
     from google.oauth2.credentials import Credentials
     from google_auth_oauthlib.flow import InstalledAppFlow
     from google.auth.transport.requests import Request
+    from google.auth.exceptions import RefreshError, TransportError
 except Exception:
     build = None
+    RefreshError = Exception  # type: ignore
+    TransportError = Exception  # type: ignore
 
-from .hashing import DRIVE_ZIP_NAME_DELIM, ZIP_SHA256_PREFIX_LEN
+
+class DriveOfflineError(RuntimeError):
+    """Raised when Google Drive cannot be reached due to missing internet / network error."""
+
+
+class DriveAuthRequiredError(RuntimeError):
+    """Raised when interactive Google sign-in is required but disabled for background tasks."""
+
+
+_OAUTH_LOCK = threading.Lock()
+
+from .app_config import get_app_dir
+from .hashing import DRIVE_ZIP_NAME_DELIM, ZIP_SHA256_PREFIX_LEN, parse_zip_name_for_fields
 from .zip_manifest import GOOGLE_DRIVE_MANIFEST_NAME, extract_zip_contents, copy_contents_into_target, normalize_save_path_for_current_user
 
 GOOGLE_DRIVE_APP_FOLDER_NAME = "SaveFinderBackups"
@@ -56,15 +78,36 @@ def _debug_mark(message: str, log_callback=None):
 
 
 def _get_script_dir() -> str:
-    # When frozen (PyInstaller), compiled modules live under an internal
-    # module folder, not next to the produced .exe — resolve relative to
-    # the executable itself so credentials/token are found where a user
-    # would naturally place them (and where --add-data drops them).
-    if getattr(sys, "frozen", False):
-        return os.path.dirname(os.path.abspath(sys.executable))
-    # Matches gui_app.py's own settings-path computation: same directory as
-    # this package (save_finder/), which is where credentials/token actually live.
-    return os.path.dirname(os.path.abspath(__file__))
+    return get_app_dir()
+
+
+def _escape_drive_query_value(value: str) -> str:
+    return str(value).replace("\\", "\\\\").replace("'", "\\'")
+
+
+def _list_all_drive_files(service, q: str, fields: str, limit: int | None = None) -> list[dict]:
+    """Paginate Drive files.list up to `limit` items (or all items if limit is None)."""
+    results: list[dict] = []
+    page_token: str | None = None
+    while True:
+        remaining = (limit - len(results)) if limit is not None else 1000
+        if remaining <= 0:
+            break
+        page_size = min(1000, remaining)
+        kwargs = {
+            "q": q,
+            "spaces": "drive",
+            "fields": f"nextPageToken, {fields}",
+            "pageSize": page_size,
+        }
+        if page_token:
+            kwargs["pageToken"] = page_token
+        resp = service.files().list(**kwargs).execute()
+        results.extend(resp.get("files", []))
+        page_token = resp.get("nextPageToken")
+        if not page_token:
+            break
+    return results
 
 
 def _safe_makedirs(p: str):
@@ -78,7 +121,29 @@ def _drive_safe_filename_fragment(s: str, max_len: int = 80) -> str:
     return s[:max_len]
 
 
-def drive_get_credentials(log_callback=None):
+def _is_network_error(exc: Exception) -> bool:
+    """Return True if exc looks like a connectivity/offline error rather than a revoked token."""
+    if isinstance(exc, (TransportError, OSError, urllib.error.URLError, TimeoutError, ConnectionError)):
+        return True
+    msg = str(exc).lower()
+    network_markers = (
+        "failed to resolve",
+        "name resolution",
+        "getaddrinfo",
+        "connection",
+        "network is unreachable",
+        "timed out",
+        "timeout",
+        "max retries exceeded",
+        "temporary failure",
+        "no route to host",
+        "offline",
+        "eof occurred",
+    )
+    return any(m in msg for m in network_markers)
+
+
+def drive_get_credentials(log_callback=None, interactive: bool = True):
     if not _drive_enabled():
         raise RuntimeError(
             "Google Drive backend unavailable (missing google-api-python-client deps)."
@@ -88,40 +153,52 @@ def drive_get_credentials(log_callback=None):
     creds_path = os.path.join(script_dir, GOOGLE_OAUTH_CLIENT_SECRETS_FILE)
     token_path = os.path.join(script_dir, GOOGLE_OAUTH_TOKEN_FILE)
 
-    if log_callback:
-        log_callback("[DRIVE] Loading/creating Google credentials...\n")
+    with _OAUTH_LOCK:
+        if log_callback:
+            log_callback("[DRIVE] Loading/creating Google credentials...\n")
 
-    creds = None
-    if os.path.exists(token_path):
-        try:
-            creds = Credentials.from_authorized_user_file(token_path, GOOGLE_DRIVE_SCOPES)
-        except Exception:
-            creds = None
-
-    if not creds or not creds.valid:
-        if creds and creds.expired and creds.refresh_token:
-            if log_callback:
-                log_callback("[DRIVE] Refreshing token...\n")
+        creds = None
+        if os.path.exists(token_path):
             try:
-                creds.refresh(Request())
+                creds = Credentials.from_authorized_user_file(token_path, GOOGLE_DRIVE_SCOPES)
             except Exception:
                 creds = None
 
         if not creds or not creds.valid:
-            if not os.path.exists(creds_path):
-                raise FileNotFoundError(
-                    f"Missing OAuth client secrets file: {creds_path}. Provide 'credentials.json' in the same folder as this script."
-                )
-            if log_callback:
-                log_callback("[DRIVE] Starting OAuth flow...\n")
-            flow = InstalledAppFlow.from_client_secrets_file(creds_path, GOOGLE_DRIVE_SCOPES)
-            creds = flow.run_local_server(port=0)
+            if creds and creds.expired and creds.refresh_token:
+                if log_callback:
+                    log_callback("[DRIVE] Refreshing token...\n")
+                try:
+                    creds.refresh(Request())
+                except Exception as e:
+                    # Network/offline errors must NOT wipe valid refresh tokens
+                    # or pop open browser sign-in tabs.
+                    if _is_network_error(e) or not isinstance(e, RefreshError):
+                        raise DriveOfflineError(
+                            f"Cannot reach Google to refresh Drive token (offline or network error): {e}"
+                        ) from e
+                    # Token was explicitly rejected/revoked by Google (RefreshError)
+                    creds = None
 
-        _safe_makedirs(os.path.dirname(token_path) or script_dir)
-        with open(token_path, "w", encoding="utf-8") as f:
-            f.write(creds.to_json())
+            if not creds or not creds.valid:
+                if not interactive:
+                    raise DriveAuthRequiredError(
+                        "Google Drive sign-in required. Click Refresh or Backup when online to sign in."
+                    )
+                if not os.path.exists(creds_path):
+                    raise FileNotFoundError(
+                        f"Missing OAuth client secrets file: {creds_path}. Provide 'credentials.json' in the same folder as this script."
+                    )
+                if log_callback:
+                    log_callback("[DRIVE] Starting OAuth flow...\n")
+                flow = InstalledAppFlow.from_client_secrets_file(creds_path, GOOGLE_DRIVE_SCOPES)
+                creds = flow.run_local_server(port=0)
 
-    return creds
+            _safe_makedirs(os.path.dirname(token_path) or script_dir)
+            with open(token_path, "w", encoding="utf-8") as f:
+                f.write(creds.to_json())
+
+        return creds
 
 
 def drive_get_service(creds, log_callback=None):
@@ -161,7 +238,7 @@ def drive_get_or_create_profile_folder(service, app_folder_id: str, profile_name
 
     profile_name = str(profile_name).strip()
 
-    # List all profile folders and match case-insensitively client-side,
+    # List all profile folders (paginated) and match case-insensitively client-side,
     # rather than Drive's exact-match `name =` query — a profile name
     # confirmed with different casing across sessions (e.g. "octopath
     # traveler 0" vs "Octopath Traveler 0") would otherwise silently create
@@ -172,8 +249,7 @@ def drive_get_or_create_profile_folder(service, app_folder_id: str, profile_name
         f"'{app_folder_id}' in parents and "
         f"mimeType = '{GOOGLE_DRIVE_PROFILE_PARENT_MIME}' and trashed = false"
     )
-    resp = service.files().list(q=q, spaces="drive", fields="files(id, name)").execute()
-    for f in resp.get("files", []):
+    for f in _list_all_drive_files(service, q=q, fields="files(id, name)", limit=None):
         if str(f.get("name", "")).strip().lower() == profile_name.lower():
             fid = f["id"]
             if log_callback:
@@ -194,44 +270,72 @@ def drive_get_or_create_profile_folder(service, app_folder_id: str, profile_name
     return fid
 
 
-def drive_list_profiles(service, app_folder_id: str, log_callback=None, limit: int = 200):
+def drive_list_profiles(service, app_folder_id: str, log_callback=None, limit: int | None = None):
     q = (
         f"'{app_folder_id}' in parents and "
         f"mimeType = '{GOOGLE_DRIVE_PROFILE_PARENT_MIME}' and trashed = false"
     )
-    resp = service.files().list(q=q, spaces="drive", fields="files(id, name)", pageSize=limit).execute()
-    return resp.get("files", [])
+    return _list_all_drive_files(service, q=q, fields="files(id, name)", limit=limit)
 
 
-def drive_list_profile_backups(service, profile_folder_id: str, save_root: str | None = None, log_callback=None, limit: int = 200):
+def drive_delete_profile_folder(service, app_folder_id: str, profile_name: str, log_callback=None) -> bool:
+    """Find and delete a profile folder by name (case-insensitive, safe for apostrophes)."""
+    target = str(profile_name or "").strip().lower()
+    if not target:
+        return False
+    profiles = drive_list_profiles(service, app_folder_id, log_callback=log_callback, limit=None)
+    matched = [p for p in profiles if str(p.get("name", "")).strip().lower() == target]
+    if not matched:
+        return False
+    for folder in matched:
+        fid = str(folder.get("id", ""))
+        if fid:
+            service.files().delete(fileId=fid).execute()
+    return True
+
+
+def drive_list_profile_backups(service, profile_folder_id: str, save_root: str | None = None, location_id: str | None = None, log_callback=None, limit: int | None = 200):
     q = (
         f"'{profile_folder_id}' in parents and trashed = false and mimeType = '{GOOGLE_DRIVE_ZIP_MIME}'"
     )
     if save_root:
-        safe_root = _drive_safe_filename_fragment(save_root)
+        safe_root = _escape_drive_query_value(_drive_safe_filename_fragment(save_root))
         q += f" and name contains '{safe_root}_'"  # best-effort
 
     q += " and not name contains 'manifest'"
 
-    resp = service.files().list(
+    files = _list_all_drive_files(
+        service,
         q=q,
-        spaces="drive",
-        fields="files(id, name, modifiedTime)",
-        pageSize=limit,
-    ).execute()
-    return resp.get("files", [])
+        fields="files(id, name, modifiedTime, size)",
+        limit=limit,
+    )
+    if save_root:
+        expected_root = _drive_safe_filename_fragment(save_root)
+        files = [
+            f for f in files
+            if parse_zip_name_for_fields(str(f.get("name", ""))).get("save_root") == expected_root
+        ]
+    if location_id:
+        files = [f for f in files if parse_zip_name_for_fields(str(f.get("name", ""))).get("path_id") == location_id]
+    files.sort(key=lambda x: x.get("modifiedTime") or "", reverse=True)
+    return files
 
 
-def drive_has_sha_dedupe_match(service, profile_folder_id: str, computed_sha12: str, log_callback=None) -> bool:
+def drive_has_sha_dedupe_match(service, profile_folder_id: str, computed_sha12: str, location_id: str | None = None, log_callback=None) -> bool:
     if not computed_sha12:
         return False
-    needle = f"{DRIVE_ZIP_NAME_DELIM}{computed_sha12}"  # contains '__sha256_<sha12>'
+    needle = _escape_drive_query_value(f"{DRIVE_ZIP_NAME_DELIM}{computed_sha12}")  # contains '__sha256_<sha12>'
     q = (
         f"'{profile_folder_id}' in parents and trashed = false and mimeType = '{GOOGLE_DRIVE_ZIP_MIME}' "
         f"and name contains '{needle}'"
     )
-    resp = service.files().list(q=q, spaces="drive", fields="files(id)", pageSize=5).execute()
-    return len(resp.get("files", [])) > 0
+    resp = service.files().list(q=q, spaces="drive", fields="files(id, name)", pageSize=5).execute()
+    return any(
+        parse_zip_name_for_fields(str(f.get("name", ""))).get("sha12") == computed_sha12
+        and (not location_id or parse_zip_name_for_fields(str(f.get("name", ""))).get("path_id") == location_id)
+        for f in resp.get("files", [])
+    )
 
 
 def drive_upload_backup_zip(
@@ -251,7 +355,9 @@ def drive_upload_backup_zip(
     save_root = _drive_safe_filename_fragment(game_root)
 
     sha12 = sha256_hex[:ZIP_SHA256_PREFIX_LEN]
-    filename = f"{save_root}_{timestamp}{DRIVE_ZIP_NAME_DELIM}{sha12}.zip"
+    location_id = manifest.get("save_location_id")
+    suffix = f"__path_{location_id}" if location_id else ""
+    filename = f"{save_root}_{timestamp}{DRIVE_ZIP_NAME_DELIM}{sha12}{suffix}.zip"
 
     if log_callback:
         log_callback(f"[DRIVE] Upload name: {filename}\n")
@@ -314,29 +420,41 @@ def drive_cleanup_old_backups(
     profile_folder_id: str,
     save_root: str,
     keep_file_id: str | None = None,
+    location_id: str | None = None,
+    keep_count: int = 5,
     log_callback=None,
 ):
     if not save_root:
         return
+    keep_count = max(1, int(keep_count or 1))
 
     try:
-        # Cleanup needs to see every backup for this save_root, not just the
-        # UI-display-sized page, or backups beyond the limit could never be
-        # cleaned up. Drive's files.list pageSize caps out at 1000 (a
-        # higher value is rejected outright with a 400 error) — this call
-        # isn't paginated, so 1000 is the real ceiling here.
+        # Paginated listing so backups beyond a single page are still cleaned up.
+        # drive_list_profile_backups returns newest first.
         backups = drive_list_profile_backups(
             service,
             profile_folder_id,
             save_root=save_root,
+            location_id=location_id,
             log_callback=log_callback,
-            limit=1000,
+            limit=None,
         )
-        to_remove = [b for b in backups if str(b.get("id", "")) and str(b.get("id", "")) != (keep_file_id or "")]
+        keep_ids: set[str] = set()
+        if keep_file_id:
+            keep_ids.add(str(keep_file_id))
+
+        for b in backups:
+            if len(keep_ids) >= keep_count:
+                break
+            bid = str(b.get("id", ""))
+            if bid:
+                keep_ids.add(bid)
+
+        to_remove = [b for b in backups if str(b.get("id", "")) and str(b.get("id", "")) not in keep_ids]
         if log_callback:
             log_callback(
                 f"[DRIVE] Cleanup: {len(backups)} backup(s) found for '{save_root}', "
-                f"removing {len(to_remove)}, keeping id={keep_file_id}\n"
+                f"keeping {len(backups) - len(to_remove)} (max {keep_count}), removing {len(to_remove)}\n"
             )
         for backup in to_remove:
             fid = str(backup.get("id", ""))
@@ -380,7 +498,14 @@ def drive_download_file(service, file_id: str, dest_path: str, log_callback=None
         log_callback("[DRIVE] Download complete\n")
 
 
-def drive_restore_backup_zip(service, file_id: str, target_dir: str, log_callback=None, temp_dir: str | None = None) -> dict:
+def drive_restore_backup_zip(
+    service,
+    file_id: str,
+    target_dir: str,
+    log_callback=None,
+    temp_dir: str | None = None,
+    clean_target: bool = False,
+) -> dict:
     """Downloads zip, extracts, then copies contents/* into target_dir."""
     if log_callback:
         log_callback("[RESTORE] Starting restore...\n")
@@ -404,7 +529,12 @@ def drive_restore_backup_zip(service, file_id: str, target_dir: str, log_callbac
         final_target = os.path.abspath(final_target)
         _safe_makedirs(final_target)
 
-        stats = copy_contents_into_target(tmp, final_target, log_callback=log_callback)
+        stats = copy_contents_into_target(
+            tmp,
+            final_target,
+            log_callback=log_callback,
+            clean_target=clean_target,
+        )
         return {"manifest": manifest, "target": final_target, "stats": stats}
 
 

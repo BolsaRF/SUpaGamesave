@@ -7,6 +7,7 @@ from .hashing import (
     ZIP_SHA256_PREFIX_LEN,
     DRIVE_ZIP_NAME_DELIM,
     drive_safe_filename_fragment,
+    parse_zip_name_for_fields,
 )
 from .zip_manifest import (
     create_zip_with_manifest,
@@ -57,7 +58,7 @@ def get_or_create_profile_folder(backups_root: str, profile_name: str, log_callb
     return dest
 
 
-def list_profile_backups(profile_folder_path: str, save_root: str | None = None, log_callback=None, limit: int = 200):
+def list_profile_backups(profile_folder_path: str, save_root: str | None = None, location_id: str | None = None, log_callback=None, limit: int = 200):
     out = []
     try:
         for fn in os.listdir(profile_folder_path):
@@ -65,17 +66,24 @@ def list_profile_backups(profile_folder_path: str, save_root: str | None = None,
                 continue
             if save_root:
                 safe_root = drive_safe_filename_fragment(save_root)
-                if f"{safe_root}_" not in fn:
+                if parse_zip_name_for_fields(fn).get("save_root") != safe_root:
                     continue
+            if location_id and parse_zip_name_for_fields(fn).get("path_id") != location_id:
+                continue
             fp = os.path.join(profile_folder_path, fn)
             mtime = os.path.getmtime(fp)
-            from datetime import datetime
+            try:
+                size = os.path.getsize(fp)
+            except Exception:
+                size = 0
+            from datetime import datetime, timezone
 
             out.append(
                 {
                     "id": fp,
                     "name": fn,
-                    "modifiedTime": datetime.utcfromtimestamp(mtime).isoformat() + "Z",
+                    "modifiedTime": datetime.fromtimestamp(mtime, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                    "size": size,
                 }
             )
     except Exception as e:
@@ -86,16 +94,18 @@ def list_profile_backups(profile_folder_path: str, save_root: str | None = None,
     return out[:limit]
 
 
-def has_sha_dedupe_match(profile_folder_path: str, computed_sha12: str) -> bool:
+def has_sha_dedupe_match(profile_folder_path: str, computed_sha12: str, location_id: str | None = None, log_callback=None) -> bool:
     if not computed_sha12:
         return False
     needle = f"{DRIVE_ZIP_NAME_DELIM}{computed_sha12}"
     try:
         for fn in os.listdir(profile_folder_path):
-            if needle in fn:
+            parsed = parse_zip_name_for_fields(fn)
+            if needle in fn and parsed.get("sha12") == computed_sha12 and (not location_id or parsed.get("path_id") == location_id):
                 return True
-    except Exception:
-        pass
+    except Exception as e:
+        if log_callback:
+            log_callback(f"[LOCAL] Dedupe check failed in {profile_folder_path}: {e}\n")
     return False
 
 
@@ -107,7 +117,9 @@ def upload_backup_zip(profile_folder_path: str, zip_path: str, manifest: dict, s
     game_root = manifest.get("game_root", "")
     save_root = drive_safe_filename_fragment(game_root)
     sha12 = sha256_hex[:ZIP_SHA256_PREFIX_LEN]
-    filename = f"{save_root}_{timestamp}{DRIVE_ZIP_NAME_DELIM}{sha12}.zip"
+    location_id = manifest.get("save_location_id")
+    suffix = f"__path_{location_id}" if location_id else ""
+    filename = f"{save_root}_{timestamp}{DRIVE_ZIP_NAME_DELIM}{sha12}{suffix}.zip"
     dest = os.path.join(profile_folder_path, filename)
     _safe_makedirs(os.path.dirname(dest) or ".")
     shutil.copy2(zip_path, dest)
@@ -116,19 +128,41 @@ def upload_backup_zip(profile_folder_path: str, zip_path: str, manifest: dict, s
     return dest
 
 
-def cleanup_old_backups(profile_folder_path: str, save_root: str, keep_path: str | None = None, log_callback=None):
+def cleanup_old_backups(
+    profile_folder_path: str,
+    save_root: str,
+    keep_path: str | None = None,
+    location_id: str | None = None,
+    keep_count: int = 5,
+    log_callback=None,
+):
     if not save_root:
         return
+    keep_count = max(1, int(keep_count or 1))
     try:
         # Cleanup needs to see every backup for this save_root, not just the
         # UI-display-sized page, or backups beyond the limit could never be
-        # cleaned up.
-        backups = list_profile_backups(profile_folder_path, save_root=save_root, log_callback=log_callback, limit=2000)
-        to_remove = [b for b in backups if str(b.get("id", "")) and str(b.get("id", "")) != (keep_path or "")]
+        # cleaned up. list_profile_backups returns newest first.
+        backups = list_profile_backups(profile_folder_path, save_root=save_root, location_id=location_id, log_callback=log_callback, limit=2000)
+        keep_ids: set[str] = set()
+        if keep_path:
+            keep_ids.add(os.path.normcase(os.path.abspath(str(keep_path))))
+
+        for b in backups:
+            if len(keep_ids) >= keep_count:
+                break
+            bid = str(b.get("id", ""))
+            if bid:
+                keep_ids.add(os.path.normcase(os.path.abspath(bid)))
+
+        to_remove = [
+            b for b in backups
+            if str(b.get("id", "")) and os.path.normcase(os.path.abspath(str(b.get("id", "")))) not in keep_ids
+        ]
         if log_callback:
             log_callback(
                 f"[LOCAL] Cleanup: {len(backups)} backup(s) found for '{save_root}', "
-                f"removing {len(to_remove)}, keeping {keep_path}\n"
+                f"keeping {len(backups) - len(to_remove)} (max {keep_count}), removing {len(to_remove)}\n"
             )
         for backup in to_remove:
             path = str(backup.get("id", ""))
@@ -151,9 +185,21 @@ def download_file(file_path: str, dest_path: str, log_callback=None):
     shutil.copy2(file_path, dest_path)
 
 
-def restore_backup_zip(file_path: str, target_dir: str, log_callback=None, temp_dir: str | None = None) -> dict:
+def restore_backup_zip(
+    file_path: str,
+    target_dir: str,
+    log_callback=None,
+    temp_dir: str | None = None,
+    clean_target: bool = False,
+) -> dict:
     # Backwards-compat wrapper over zip_manifest helpers
-    return restore_zip_to_target(file_path, target_dir, log_callback=log_callback, temp_dir=temp_dir)
+    return restore_zip_to_target(
+        file_path,
+        target_dir,
+        log_callback=log_callback,
+        temp_dir=temp_dir,
+        clean_target=clean_target,
+    )
 
 
 def list_profiles_storage_root(default_root: str | None = None):

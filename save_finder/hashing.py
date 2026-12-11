@@ -54,6 +54,11 @@ def compute_directory_tree_hash(root_path: str, chunk_size: int = 1024 * 1024) -
     return h.hexdigest()
 
 
+def compute_save_location_id(path: str) -> str:
+    normalized = os.path.normcase(os.path.abspath(path)).replace("\\", "/")
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:12]
+
+
 def drive_safe_filename_fragment(s: str, max_len: int = 80) -> str:
     s = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(s)).strip("._- ")
     if not s:
@@ -83,5 +88,10 @@ def parse_zip_name_for_fields(filename: str) -> dict:
     if not m:
         return {"save_root": None, "timestamp": None, "sha12": sha12}
 
-    return {"save_root": m.group("save_root"), "timestamp": m.group("timestamp"), "sha12": sha12}
+    path_id = None
+    path_match = re.search(r"__path_([a-zA-Z0-9]+)$", right or "")
+    if path_match:
+        path_id = path_match.group(1)[:ZIP_SHA256_PREFIX_LEN]
+
+    return {"save_root": m.group("save_root"), "timestamp": m.group("timestamp"), "sha12": sha12, "path_id": path_id}
 

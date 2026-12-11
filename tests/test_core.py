@@ -1,0 +1,357 @@
+from __future__ import annotations
+
+import os
+import tempfile
+import time
+import unittest
+import zipfile
+from pathlib import Path
+
+from save_finder.game_detector import detect_game_root_from_exe
+from save_finder.game_icons import clean_profile_name_for_search
+from save_finder.qt_ui.main_window import _format_backup_label as format_backup_label
+from save_finder.hashing import (
+    compute_directory_tree_hash,
+    compute_save_location_id,
+    parse_zip_name_for_fields,
+)
+from save_finder.ludusavi import (
+    lookup_ludusavi_saves,
+    normalize_game_title,
+    parse_ludusavi_yaml,
+)
+from save_finder.storage_drive import (
+    DriveAuthRequiredError,
+    DriveOfflineError,
+    _escape_drive_query_value,
+    _is_network_error,
+    drive_cleanup_old_backups,
+    drive_delete_profile_folder,
+    drive_list_profiles,
+)
+from save_finder.storage_local import (
+    cleanup_old_backups,
+    has_sha_dedupe_match,
+    list_profile_backups,
+    upload_backup_zip,
+)
+from save_finder.zip_manifest import (
+    create_zip_with_manifest,
+    extract_zip_contents,
+    normalize_save_path_for_current_user,
+    restore_zip_to_target,
+)
+
+
+class _FakeRequest:
+    def __init__(self, payload):
+        self._payload = payload
+
+    def execute(self):
+        return self._payload
+
+
+class _FakeFilesResource:
+    def __init__(self, pages):
+        self._pages = pages
+        self.deleted_ids = []
+
+    def list(self, **kwargs):
+        token = kwargs.get("pageToken")
+        page = self._pages.get(token, {"files": []})
+        return _FakeRequest(page)
+
+    def delete(self, fileId):
+        self.deleted_ids.append(fileId)
+        return _FakeRequest({})
+
+
+class _FakeDriveService:
+    def __init__(self, pages):
+        self._files = _FakeFilesResource(pages)
+
+    def files(self):
+        return self._files
+
+
+class TestSaveFinderCore(unittest.TestCase):
+    def test_directory_tree_hash_deterministic_and_sensitive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d1 = Path(tmp) / "save1"
+            d1.mkdir()
+            (d1 / "slot1.sav").write_bytes(b"hello world")
+            (d1 / "sub").mkdir()
+            (d1 / "sub" / "meta.json").write_text('{"level": 5}', encoding="utf-8")
+
+            h1 = compute_directory_tree_hash(str(d1))
+            h2 = compute_directory_tree_hash(str(d1))
+            self.assertEqual(h1, h2)
+
+            (d1 / "slot1.sav").write_bytes(b"hello world!")
+            h3 = compute_directory_tree_hash(str(d1))
+            self.assertNotEqual(h3, h1)
+
+    def test_parse_zip_name_for_fields(self):
+        parsed = parse_zip_name_for_fields(
+            "SaveGames_20261210-215300__sha256_abcdef123456__path_998877665544.zip"
+        )
+        self.assertEqual(parsed["save_root"], "SaveGames")
+        self.assertEqual(parsed["timestamp"], "20261210-215300")
+        self.assertEqual(parsed["sha12"], "abcdef123456")
+        self.assertEqual(parsed["path_id"], "998877665544")
+
+    def test_compute_save_location_id_stable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "MyGame" / "Saves"
+            self.assertEqual(
+                compute_save_location_id(str(p)),
+                compute_save_location_id(str(p) + os.sep),
+            )
+
+    def test_zip_roundtrip_and_clean_restore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src = tmp_path / "src_save"
+            src.mkdir()
+            (src / "slot1.sav").write_text("v1", encoding="utf-8")
+
+            zip_path = tmp_path / "backup.zip"
+            manifest = {
+                "timestamp": "20261210-120000",
+                "game_root": "src_save",
+                "original_save_path": str(src),
+            }
+            create_zip_with_manifest(str(zip_path), manifest, str(src))
+
+            target = tmp_path / "target_save"
+            target.mkdir()
+            (target / "slot1.sav").write_text("v2", encoding="utf-8")
+            (target / "extra_newer.sav").write_text("stale", encoding="utf-8")
+
+            # Overlay restore keeps extra_newer.sav
+            restore_zip_to_target(str(zip_path), str(target), clean_target=False)
+            self.assertEqual((target / "slot1.sav").read_text(encoding="utf-8"), "v1")
+            self.assertTrue((target / "extra_newer.sav").exists())
+
+            # Clean restore removes extra_newer.sav
+            (target / "slot1.sav").write_text("v3", encoding="utf-8")
+            restore_zip_to_target(str(zip_path), str(target), clean_target=True)
+            self.assertEqual((target / "slot1.sav").read_text(encoding="utf-8"), "v1")
+            self.assertFalse((target / "extra_newer.sav").exists())
+
+    def test_extract_zip_blocks_zip_slip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bad_zip = tmp_path / "evil.zip"
+            with zipfile.ZipFile(bad_zip, "w") as zf:
+                zf.writestr("../../outside.txt", "pwned")
+
+            out_dir = tmp_path / "out"
+            with self.assertRaises(ValueError):
+                extract_zip_contents(str(bad_zip), str(out_dir))
+
+    def test_normalize_save_path_for_current_user(self):
+        home = os.path.abspath(os.path.expanduser("~"))
+        mapped = normalize_save_path_for_current_user(
+            r"C:\Users\NonExistentOtherUser12345\Saved Games\MyGame"
+        )
+        if os.name == "nt" and "\\users\\" in home.lower():
+            self.assertTrue(mapped.lower().startswith(home.lower()))
+            self.assertTrue(mapped.lower().endswith(os.path.join("saved games", "mygame")))
+
+    def test_local_dedupe_accepts_log_callback_and_retention(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            prof_dir = tmp_path / "ProfileA"
+            prof_dir.mkdir()
+            dummy_zip = tmp_path / "dummy.zip"
+            dummy_zip.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+
+            loc_id = "112233445566"
+            uploaded = []
+            now = time.time()
+            for i in range(5):
+                sha = f"{i:012d}" + "a" * 52
+                manifest = {
+                    "timestamp": f"20261210-12000{i}",
+                    "game_root": "SaveGames",
+                    "save_location_id": loc_id,
+                }
+                p = upload_backup_zip(str(prof_dir), str(dummy_zip), manifest, sha)
+                os.utime(p, (now + i, now + i))
+                uploaded.append((p, sha[:12]))
+
+            self.assertTrue(
+                has_sha_dedupe_match(
+                    str(prof_dir), uploaded[0][1], location_id=loc_id, log_callback=lambda _m: None
+                )
+            )
+            self.assertFalse(
+                has_sha_dedupe_match(
+                    str(prof_dir), "ffffffffffff", location_id=loc_id, log_callback=lambda _m: None
+                )
+            )
+
+            listed = list_profile_backups(str(prof_dir), save_root="SaveGames", location_id=loc_id)
+            self.assertEqual(len(listed), 5)
+            self.assertTrue(all("size" in b and b["size"] > 0 for b in listed))
+
+            cleanup_old_backups(
+                str(prof_dir),
+                save_root="SaveGames",
+                keep_path=uploaded[-1][0],
+                location_id=loc_id,
+                keep_count=3,
+            )
+            remaining = list_profile_backups(str(prof_dir), save_root="SaveGames", location_id=loc_id)
+            self.assertEqual(len(remaining), 3)
+            remaining_paths = {os.path.normcase(os.path.abspath(b["id"])) for b in remaining}
+            self.assertIn(os.path.normcase(os.path.abspath(uploaded[-1][0])), remaining_paths)
+
+    def test_drive_query_escaping(self):
+        self.assertEqual(_escape_drive_query_value("Baldur's Gate 3"), "Baldur\\'s Gate 3")
+
+    def test_drive_network_error_detection(self):
+        self.assertTrue(_is_network_error(OSError("getaddrinfo failed")))
+        self.assertTrue(_is_network_error(TimeoutError("timed out")))
+        self.assertTrue(_is_network_error(RuntimeError("Failed to resolve 'oauth2.googleapis.com'")))
+        self.assertFalse(_is_network_error(RuntimeError("invalid_grant: Token has been expired or revoked.")))
+
+    def test_drive_pagination_and_apostrophe_delete(self):
+        pages = {
+            None: {
+                "files": [{"id": "p1", "name": "Hades"}],
+                "nextPageToken": "tok2",
+            },
+            "tok2": {
+                "files": [{"id": "p2", "name": "Baldur's Gate 3"}],
+            },
+        }
+        svc = _FakeDriveService(pages)
+        profiles = drive_list_profiles(svc, "app_root")
+        self.assertEqual([p["name"] for p in profiles], ["Hades", "Baldur's Gate 3"])
+
+        self.assertTrue(drive_delete_profile_folder(svc, "app_root", "baldur's gate 3"))
+        self.assertEqual(svc._files.deleted_ids, ["p2"])
+
+    def test_drive_cleanup_retention(self):
+        pages = {
+            None: {
+                "files": [
+                    {"id": "f1", "name": "Saves_20261210-100001__sha256_111111111111__path_aaaaaaaaaaaa.zip", "modifiedTime": "2026-12-10T10:00:01Z"},
+                    {"id": "f2", "name": "Saves_20261210-100002__sha256_222222222222__path_aaaaaaaaaaaa.zip", "modifiedTime": "2026-12-10T10:00:02Z"},
+                    {"id": "f3", "name": "Saves_20261210-100003__sha256_333333333333__path_aaaaaaaaaaaa.zip", "modifiedTime": "2026-12-10T10:00:03Z"},
+                    {"id": "f4", "name": "Saves_20261210-100004__sha256_444444444444__path_aaaaaaaaaaaa.zip", "modifiedTime": "2026-12-10T10:00:04Z"},
+                ]
+            }
+        }
+        svc = _FakeDriveService(pages)
+        drive_cleanup_old_backups(
+            svc,
+            "prof1",
+            save_root="Saves",
+            keep_file_id="f4",
+            location_id="aaaaaaaaaaaa",
+            keep_count=2,
+        )
+        self.assertEqual(set(svc._files.deleted_ids), {"f1", "f2"})
+
+    def test_ludusavi_yaml_parse_and_lookup(self):
+        sample_yaml = """
+"Hollow Knight":
+  files:
+    "<base>/Saves":
+      tags:
+        - save
+      when:
+        - os: windows
+    "<home>/.config/hollow_knight":
+      tags:
+        - save
+      when:
+        - os: linux
+    "<base>/settings.ini":
+      tags:
+        - config
+      when:
+        - os: windows
+  steam:
+    id: 367520
+"""
+        index = parse_ludusavi_yaml(sample_yaml)
+        self.assertIn("367520", index["by_steam_id"])
+        self.assertEqual(index["by_steam_id"]["367520"], ["<base>/Saves"])
+        self.assertIn(normalize_game_title("Hollow Knight"), index["by_name"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            game_dir = Path(tmp) / "Hollow Knight"
+            save_dir = game_dir / "Saves"
+            save_dir.mkdir(parents=True)
+
+            hits = lookup_ludusavi_saves(str(game_dir), app_id="367520", index=index)
+            self.assertEqual(hits, [os.path.normpath(str(save_dir))])
+
+            hits_by_name = lookup_ludusavi_saves(str(game_dir), app_id=None, index=index)
+            self.assertEqual(hits_by_name, [os.path.normpath(str(save_dir))])
+
+    def test_format_backup_label(self):
+        label = format_backup_label(
+            {
+                "name": "SaveGames_20261210-215300__sha256_abcdef123456__path_998877665544.zip",
+                "size": 2 * 1024 * 1024,
+            }
+        )
+        self.assertIn("SaveGames", label)
+        self.assertIn("2026-12-10 21:53:00", label)
+        self.assertIn("2.0 MB", label)
+
+    def test_clean_profile_name_for_search(self):
+        self.assertEqual(clean_profile_name_for_search("Grounded.2.v0.4.2.1.Early.Access"), "Grounded 2")
+        self.assertEqual(clean_profile_name_for_search("TheOuterWorlds2"), "The Outer Worlds 2")
+        self.assertEqual(clean_profile_name_for_search("Aether.and.Iron"), "Aether and Iron")
+
+    def test_game_detector_fingerprints_and_exclusions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            # 1. Unreal Engine layout: <Root>/<Project>/Binaries/Win64/Game-Win64-Shipping.exe
+            ue_root = tmp_path / "CoolUnrealGame"
+            (ue_root / "Engine").mkdir(parents=True)
+            ue_exe = ue_root / "MyProj" / "Binaries" / "Win64" / "MyProj-Win64-Shipping.exe"
+            ue_exe.parent.mkdir(parents=True)
+            ue_exe.write_bytes(b"MZ")
+            self.assertEqual(
+                os.path.normcase(detect_game_root_from_exe(str(ue_exe), steam_common_roots=[]) or ""),
+                os.path.normcase(str(ue_root)),
+            )
+
+            # 2. Unity game (non-Steam portable folder)
+            unity_root = tmp_path / "IndieUnityGame"
+            unity_root.mkdir()
+            (unity_root / "UnityPlayer.dll").write_bytes(b"MZ")
+            unity_exe = unity_root / "IndieGame.exe"
+            unity_exe.write_bytes(b"MZ")
+            self.assertEqual(
+                os.path.normcase(detect_game_root_from_exe(str(unity_exe), steam_common_roots=[]) or ""),
+                os.path.normcase(str(unity_root)),
+            )
+
+            # 3. Non-game executable (browser) is always ignored even if fullscreen
+            fake_chrome = tmp_path / "chrome.exe"
+            fake_chrome.write_bytes(b"MZ")
+            self.assertIsNone(detect_game_root_from_exe(str(fake_chrome), is_fullscreen=True, steam_common_roots=[]))
+
+            # 4. Standalone retro game detected via fullscreen fallback
+            retro_root = tmp_path / "RetroGame"
+            retro_root.mkdir()
+            retro_exe = retro_root / "RetroGame.exe"
+            retro_exe.write_bytes(b"MZ")
+            self.assertIsNone(detect_game_root_from_exe(str(retro_exe), is_fullscreen=False, steam_common_roots=[]))
+            self.assertEqual(
+                os.path.normcase(detect_game_root_from_exe(str(retro_exe), is_fullscreen=True, steam_common_roots=[]) or ""),
+                os.path.normcase(str(retro_root)),
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

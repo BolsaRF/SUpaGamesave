@@ -11,8 +11,9 @@ try:
 except ImportError:
     winreg = None  # type: ignore
 
-from .app_config import APP_SETTINGS_FILE, load_setting
+from .app_config import APP_SETTINGS_FILE, APP_SETTINGS_LUDUSAVI_ENABLED, get_app_dir, load_setting
 from .hashing import compute_directory_tree_hash  # may be useful elsewhere
+from .ludusavi import lookup_ludusavi_saves
 
 _ID_KEYED_CONTAINERS_SETTING_KEY = "id_keyed_save_containers"
 _ID_CACHE_FILENAME = "emu_id_cache.json"
@@ -82,7 +83,7 @@ def _get_id_keyed_containers(log_callback):
     ]
     containers.extend(find_steam_userdata_folders(log_callback))
 
-    settings_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), APP_SETTINGS_FILE)
+    settings_path = os.path.join(get_app_dir(), APP_SETTINGS_FILE)
     extra = load_setting(settings_path, _ID_KEYED_CONTAINERS_SETTING_KEY, "") or ""
     for name in extra.split(","):
         name = name.strip()
@@ -93,7 +94,7 @@ def _get_id_keyed_containers(log_callback):
 
 
 def _id_cache_path():
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), _ID_CACHE_FILENAME)
+    return os.path.join(get_app_dir(), _ID_CACHE_FILENAME)
 
 
 def _load_id_cache():
@@ -216,7 +217,7 @@ def get_unreal_project_name(game_directory):
     return list(set(keywords))
 
 
-def run_save_finder(game_directory, log_callback, success_callback):
+def run_save_finder(game_directory, log_callback, success_callback, use_ludusavi: bool | None = None):
     """Executes the deep scan logic and routes output back to the GUI."""
 
     ini_files_to_check = [
@@ -347,6 +348,22 @@ def run_save_finder(game_directory, log_callback, success_callback):
     all_search_terms = list(set(high_priority_keywords + dev_keywords + pub_keywords))
 
     verified_save_directories = []
+
+    # --- LUDUSAVI COMMUNITY MANIFEST LOOKUP ---
+    if use_ludusavi is None:
+        settings_path = os.path.join(get_app_dir(), APP_SETTINGS_FILE)
+        use_ludusavi = load_setting(settings_path, APP_SETTINGS_LUDUSAVI_ENABLED, "1") == "1"
+
+    if use_ludusavi:
+        ludusavi_hits = lookup_ludusavi_saves(
+            game_directory,
+            app_id=app_id,
+            game_name_hints=[clean_name],
+            log_callback=log_callback,
+        )
+        for hit in ludusavi_hits:
+            log_callback(f"   [LUDUSAVI] Verified save folder: {hit}\n")
+            verified_save_directories.append((hit, 110))
 
     # --- NAMED EMULATOR FOLDERS ---
     # New step: Check for emulators that use a name (e.g., "RUNE") instead of a numeric ID,

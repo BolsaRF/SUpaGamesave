@@ -1,0 +1,396 @@
+"""Zero-config Windows game launch/exit detector.
+
+Uses built-in Win32 ctypes APIs (no extra pip dependencies, no admin rights)
+to detect when a game is played and exited, then hands the game's root folder
+to SaveFinder's scanner.
+"""
+from __future__ import annotations
+
+import ctypes
+import ctypes.wintypes
+import json
+import os
+import re
+import time
+
+from .app_config import get_app_dir
+
+_SEEN_GAMES_FILE = "seen_games.json"
+
+# Common non-game executables that should never be treated as games
+_IGNORED_EXES = {
+    "explorer.exe", "searchhost.exe", "shellexperiencehost.exe", "startmenuexperiencehost.exe",
+    "applicationframehost.exe", "taskmgr.exe", "cmd.exe", "powershell.exe", "pwsh.exe",
+    "windowsterminal.exe", "conhost.exe", "msiexec.exe", "regedit.exe", "mmc.exe",
+    "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe", "arc.exe",
+    "discord.exe", "slack.exe", "teams.exe", "ms-teams.exe", "telegram.exe", "whatsapp.exe",
+    "spotify.exe", "vlc.exe", "mpv.exe", "mpc-hc64.exe", "mpc-be64.exe", "potplayermini64.exe",
+    "code.exe", "cursor.exe", "antigravity.exe", "devenv.exe", "pycharm64.exe", "idea64.exe",
+    "notepad.exe", "notepad++.exe", "sublime_text.exe",
+    "steam.exe", "steamwebhelper.exe", "epicgameslauncher.exe", "upc.exe", "eadesktop.exe",
+    "galaxyclient.exe", "playnite.desktopapp.exe", "playnite.fullscreenapp.exe",
+    "battle.net.exe", "riotclientservices.exe", "xboxpcapp.exe", "gamingservices.exe",
+    "obs64.exe", "obs32.exe", "nvidia share.exe", "nvcontainer.exe", "geforceexperience.exe",
+    "python.exe", "pythonw.exe", "savefinder.exe",
+    "winword.exe", "excel.exe", "powerpnt.exe", "outlook.exe", "acrobat.exe",
+    "photoshop.exe", "premiere.exe", "afterfx.exe", "blender.exe", "gimp-2.10.exe",
+    "7zfm.exe", "winrar.exe", "qbittorrent.exe", "everything.exe",
+}
+
+# Subfolder names that sit below the real game root (walk upward past these)
+_BIN_SUBDIRS = {
+    "bin", "bin64", "bin32", "binaries", "win64", "win32", "x64", "x86",
+    "shipping", "release", "retail", "game", "client", "launcher", "system",
+    "engine", "windows", "windowsnoeditor",
+}
+
+# Specific filenames/DLLs that strongly identify a game folder
+_GAME_FINGERPRINT_FILES = {
+    "unityplayer.dll", "gameassembly.dll",
+    "steam_api.dll", "steam_api64.dll", "steam_emu.ini", "steam_api.ini", "steam_api64.ini",
+    "flt.ini", "tenoke.ini", "rune.ini", "epic_emu.ini", "uplay_emu.ini",
+    "uplay_r1_loader.dll", "uplay_r1_loader64.dll", "uplay_r2_loader.dll", "uplay_r2_loader64.dll",
+    "eossdk-win64-shipping.dll", "eossdk-win32-shipping.dll",
+    "galaxy.dll", "galaxy64.dll",
+    "bink2w64.dll", "binkw64.dll", "binkw32.dll",
+    "fmod.dll", "fmod64.dll", "fmodstudio.dll",
+    "nvngx_dlss.dll", "amd_fidelityfx_dx12.dll",
+    "xinput1_3.dll", "xinput1_4.dll",
+    "data.win",  # GameMaker
+}
+
+_GAME_ASSET_EXTENSIONS = {
+    ".pak", ".pck", ".vpk", ".bsa", ".ba2", ".forge", ".rpf", ".rgss3a", ".rgss2a", ".rgssad",
+}
+
+
+def get_steam_library_folders() -> list[str]:
+    """Read Steam's libraryfolders.vdf to discover all Steam steamapps/common roots."""
+    if os.name != "nt":
+        return []
+    steam_path = None
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as key:
+            val, _ = winreg.QueryValueEx(key, "SteamPath")
+            if val and os.path.isdir(val):
+                steam_path = os.path.normpath(val)
+    except Exception:
+        pass
+
+    if not steam_path:
+        for base in (os.environ.get("ProgramFiles(x86)"), os.environ.get("ProgramFiles")):
+            if base and os.path.isdir(os.path.join(base, "Steam")):
+                steam_path = os.path.join(base, "Steam")
+                break
+
+    if not steam_path:
+        return []
+
+    roots: list[str] = []
+    default_common = os.path.join(steam_path, "steamapps", "common")
+    if os.path.isdir(default_common):
+        roots.append(os.path.normcase(os.path.abspath(default_common)))
+
+    vdf_path = os.path.join(steam_path, "steamapps", "libraryfolders.vdf")
+    if os.path.isfile(vdf_path):
+        try:
+            text = open(vdf_path, "r", encoding="utf-8", errors="replace").read()
+            for match in re.finditer(r'"path"\s+"([^"]+)"', text):
+                lib = match.group(1).replace("\\\\", "\\")
+                common = os.path.join(lib, "steamapps", "common")
+                if os.path.isdir(common):
+                    roots.append(os.path.normcase(os.path.abspath(common)))
+        except Exception:
+            pass
+
+    return list(dict.fromkeys(roots))
+
+
+def _is_system_or_app_path(exe_path: str) -> bool:
+    norm = os.path.normcase(os.path.abspath(exe_path))
+    windir = os.path.normcase(os.environ.get("WINDIR", r"C:\Windows"))
+    if norm.startswith(windir + os.sep):
+        return True
+    local_app = os.path.normcase(os.environ.get("LOCALAPPDATA", ""))
+    if local_app:
+        for sub in ("programs", "microsoft", "packages", "discord", "google"):
+            if norm.startswith(os.path.join(local_app, sub) + os.sep):
+                return True
+    for pf in (os.environ.get("ProgramFiles", ""), os.environ.get("ProgramFiles(x86)", "")):
+        if pf:
+            pf_norm = os.path.normcase(pf)
+            for sub in ("windowsapps", "common files", "microsoft", "google", "mozilla firefox", "videolan"):
+                if norm.startswith(os.path.join(pf_norm, sub) + os.sep):
+                    return True
+    return False
+
+
+def _has_game_fingerprints(folder: str) -> bool:
+    """Return True if folder contains clear game engine / loader / asset files."""
+    try:
+        entries = os.listdir(folder)
+    except Exception:
+        return False
+
+    for entry in entries:
+        low = entry.lower()
+        if low in _GAME_FINGERPRINT_FILES:
+            return True
+        if low.startswith(("physx", "fmod", "wwise", "bink", "uplay_r", "eossdk")):
+            if low.endswith(".dll"):
+                return True
+        _, ext = os.path.splitext(low)
+        if ext in _GAME_ASSET_EXTENSIONS:
+            return True
+        if low == "engine" and os.path.isdir(os.path.join(folder, entry)):
+            return True
+        if low.endswith("_data") and os.path.isdir(os.path.join(folder, entry)):
+            return True
+        if low == "renpy" and os.path.isdir(os.path.join(folder, entry)):
+            return True
+    return False
+
+
+def _resolve_game_root(exe_path: str, steam_common_roots: list[str]) -> str:
+    """Walk upward from exe_path past Binaries/Win64/bin/etc. to find the game's root folder."""
+    abs_exe = os.path.abspath(exe_path)
+    exe_norm = os.path.normcase(abs_exe)
+
+    # If inside a Steam steamapps/common/<GameFolder>/..., return <GameFolder> directly!
+    for common in steam_common_roots:
+        prefix = common + os.sep
+        if exe_norm.startswith(prefix):
+            rel = abs_exe[len(prefix):]
+            first = rel.split(os.sep)[0]
+            if first:
+                return os.path.join(common, first)
+
+    cur = os.path.dirname(abs_exe)
+    # Walk up at most 4 levels while inside known binary/engine subfolders
+    for _ in range(4):
+        base = os.path.basename(cur).lower()
+        parent = os.path.dirname(cur)
+        if not parent or parent == cur:
+            break
+        # Unreal layout: <Root>/<Project>/Binaries/Win64/Exe.exe -> parent of Binaries -> <Root>
+        if base in _BIN_SUBDIRS:
+            cur = parent
+            continue
+        # If parent has an "Engine" directory, parent is the true Unreal root
+        if os.path.isdir(os.path.join(parent, "Engine")):
+            cur = parent
+            continue
+        break
+
+    return cur
+
+
+def detect_game_root_from_exe(
+    exe_path: str,
+    is_fullscreen: bool = False,
+    steam_common_roots: list[str] | None = None,
+) -> str | None:
+    """Determine if exe_path belongs to a game and return its root directory, else None."""
+    if not exe_path or not os.path.isfile(exe_path):
+        return None
+
+    exe_name = os.path.basename(exe_path).lower()
+    if exe_name in _IGNORED_EXES:
+        return None
+    if any(tok in exe_name for tok in ("unins", "setup", "install", "updater", "crash", "redist")):
+        return None
+    if _is_system_or_app_path(exe_path):
+        return None
+
+    steam_roots = steam_common_roots if steam_common_roots is not None else get_steam_library_folders()
+    exe_norm = os.path.normcase(os.path.abspath(exe_path))
+
+    # 1. Inside a known Steam library -> definitely a game
+    for common in steam_roots:
+        if exe_norm.startswith(common + os.sep):
+            return _resolve_game_root(exe_path, steam_roots)
+
+    # 2. Check game fingerprints in exe dir and resolved game root
+    exe_dir = os.path.dirname(os.path.abspath(exe_path))
+    game_root = _resolve_game_root(exe_path, steam_roots)
+    if "-win64-shipping.exe" in exe_name or "-win32-shipping.exe" in exe_name:
+        return game_root
+    if _has_game_fingerprints(exe_dir) or (game_root != exe_dir and _has_game_fingerprints(game_root)):
+        return game_root
+
+    # 3. Fullscreen fallback for standalone/retro/indie games not in system dirs
+    if is_fullscreen:
+        return game_root
+
+    return None
+
+
+def get_foreground_process_info() -> tuple[int | None, str | None, bool]:
+    """Return (pid, exe_path, is_fullscreen) for the current Windows foreground window."""
+    if os.name != "nt":
+        return None, None, False
+    try:
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return None, None, False
+
+        pid = ctypes.wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return None, None, False
+
+        # PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        handle = kernel32.OpenProcess(0x1000, False, pid.value)
+        if not handle:
+            return pid.value, None, False
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = ctypes.wintypes.DWORD(len(buf))
+            if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                return pid.value, None, False
+            exe_path = buf.value
+        finally:
+            kernel32.CloseHandle(handle)
+
+        # Check if window covers its monitor (exclusive fullscreen OR borderless
+        # windowed fullscreen, including on secondary monitors with different resolutions)
+        is_fullscreen = False
+        try:
+            rect = ctypes.wintypes.RECT()
+            if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                w = rect.right - rect.left
+                h = rect.bottom - rect.top
+
+                class _MONITORINFO(ctypes.Structure):
+                    _fields_ = [
+                        ("cbSize", ctypes.wintypes.DWORD),
+                        ("rcMonitor", ctypes.wintypes.RECT),
+                        ("rcWork", ctypes.wintypes.RECT),
+                        ("dwFlags", ctypes.wintypes.DWORD),
+                    ]
+
+                # MONITOR_DEFAULTTONEAREST = 2
+                hmon = user32.MonitorFromWindow(hwnd, 2)
+                mi = _MONITORINFO()
+                mi.cbSize = ctypes.sizeof(_MONITORINFO)
+                if hmon and user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                    mw = mi.rcMonitor.right - mi.rcMonitor.left
+                    mh = mi.rcMonitor.bottom - mi.rcMonitor.top
+                else:
+                    mw = user32.GetSystemMetrics(0)
+                    mh = user32.GetSystemMetrics(1)
+
+                if mw > 0 and mh > 0 and w >= mw - 8 and h >= mh - 8:
+                    is_fullscreen = True
+        except Exception:
+            pass
+
+        return pid.value, exe_path, is_fullscreen
+    except Exception:
+        return None, None, False
+
+
+def is_pid_running(pid: int) -> bool:
+    """Check if a Windows PID is still alive."""
+    if os.name != "nt" or not pid:
+        return False
+    try:
+        kernel32 = ctypes.windll.kernel32
+        # PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.wintypes.DWORD()
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return exit_code.value == 259  # STILL_ACTIVE
+            return False
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return False
+
+
+def _seen_games_path() -> str:
+    return os.path.join(get_app_dir(), _SEEN_GAMES_FILE)
+
+
+def load_seen_games() -> set[str]:
+    try:
+        with open(_seen_games_path(), "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, list):
+                return {os.path.normcase(os.path.abspath(p)) for p in data if p}
+    except Exception:
+        pass
+    return set()
+
+
+def mark_game_seen(game_root: str):
+    seen = load_seen_games()
+    seen.add(os.path.normcase(os.path.abspath(game_root)))
+    try:
+        os.makedirs(os.path.dirname(_seen_games_path()) or ".", exist_ok=True)
+        with open(_seen_games_path(), "w", encoding="utf-8") as f:
+            json.dump(sorted(seen), f, indent=2)
+    except Exception:
+        pass
+
+
+class GameSessionTracker:
+    """Polls foreground window lightly and fires a callback when an untracked game exits."""
+
+    def __init__(self, on_game_exited):
+        self._on_game_exited = on_game_exited
+        self._steam_roots = get_steam_library_folders()
+        self._active_pid: int | None = None
+        self._active_game_root: str | None = None
+        self._active_started_at: float = 0.0
+        self._seen_roots: set[str] = load_seen_games()
+
+    def is_seen(self, game_root: str) -> bool:
+        return os.path.normcase(os.path.abspath(game_root)) in self._seen_roots
+
+    def mark_seen(self, game_root: str):
+        norm = os.path.normcase(os.path.abspath(game_root))
+        self._seen_roots.add(norm)
+        mark_game_seen(game_root)
+
+    def poll(self, known_profile_norm_names: set[str]):
+        """Check active game exit or detect a newly launched untracked game."""
+        # 1. If we're currently tracking an active game session, wait for it to exit
+        if self._active_pid is not None and self._active_game_root is not None:
+            if not is_pid_running(self._active_pid):
+                exited_root = self._active_game_root
+                self._active_pid = None
+                self._active_game_root = None
+                self.mark_seen(exited_root)
+                self._on_game_exited(exited_root)
+            return
+
+        # 2. Otherwise inspect the foreground window
+        pid, exe_path, is_fs = get_foreground_process_info()
+        if not pid or not exe_path:
+            return
+
+        game_root = detect_game_root_from_exe(exe_path, is_fullscreen=is_fs, steam_common_roots=self._steam_roots)
+        if not game_root:
+            return
+
+        if self.is_seen(game_root):
+            return
+
+        # Skip if a profile with this name already exists
+        folder_norm = re.sub(r"[^a-z0-9]+", "", os.path.basename(game_root).lower())
+        if folder_norm and folder_norm in known_profile_norm_names:
+            self.mark_seen(game_root)
+            return
+
+        self._active_pid = pid
+        self._active_game_root = game_root
+        self._active_started_at = time.time()

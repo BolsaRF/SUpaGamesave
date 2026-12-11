@@ -14,10 +14,27 @@ APP_SETTINGS_START_AT_LOGIN = "start_at_login"
 APP_SETTINGS_WINDOW_GEOMETRY = "window_geometry"
 APP_SETTINGS_PANEL_SPLIT = "panel_split_x"
 APP_SETTINGS_TEMP_DIR = "temp_dir"
+APP_SETTINGS_RETENTION_COUNT = "backup_retention_count"
+APP_SETTINGS_CLEAN_RESTORE = "clean_restore"
+APP_SETTINGS_LUDUSAVI_ENABLED = "ludusavi_enabled"
+APP_SETTINGS_PROFILE_VIEW_MODE = "profile_view_mode"
+APP_SETTINGS_TRAY_NOTIFICATIONS = "tray_notifications"
+APP_SETTINGS_GAME_DETECT_MODE = "game_detect_mode"
+
+
+def get_app_dir() -> str:
+    """Directory for app-owned data files (settings, caches, OAuth tokens).
+
+    When frozen with PyInstaller, resolve next to the executable so user
+    config/tokens aren't buried inside an internal bundle directory.
+    """
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
 
 
 def _get_script_dir() -> str:
-    return os.path.dirname(os.path.abspath(__file__))
+    return get_app_dir()
 
 
 def load_setting(settings_path: str, key: str, fallback: str | None = None) -> str | None:

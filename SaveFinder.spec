@@ -22,7 +22,7 @@ _site_packages = os.path.dirname(os.path.dirname(_cffi_pkg_file))
 _cffi_backend = os.path.join(_site_packages, "_cffi_backend*.pyd")
 
 a = Analysis(
-    ['save_finder\\gui_app.py'],
+    ['save_finder\\qt_ui\\main_window.py'],
     pathex=[],
     binaries=[
         (_cffi_backend, '.'),
@@ -30,6 +30,7 @@ a = Analysis(
     datas=[
         ('credentials.json', '.'),
         ('token.json', '.'),
+        ('save_finder\\qt_ui\\check.svg', 'save_finder/qt_ui'),
         (_DISCOVERY_DOCS_DIR, 'googleapiclient/discovery_cache/documents'),
     ],
     hiddenimports=[
@@ -39,7 +40,23 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=[
+        'customtkinter',
+        'tkinter',
+        'PIL',
+        'pystray',
+        'PySide6.QtWebEngineCore',
+        'PySide6.QtWebEngineWidgets',
+        'PySide6.QtWebEngineQuick',
+        'PySide6.QtPdf',
+        'PySide6.QtPdfWidgets',
+        'PySide6.Qt3DCore',
+        'PySide6.Qt3DRender',
+        'PySide6.QtMultimedia',
+        'PySide6.QtMultimediaWidgets',
+        'PySide6.QtQuick',
+        'PySide6.QtQml',
+    ],
     noarchive=False,
     optimize=0,
 )
