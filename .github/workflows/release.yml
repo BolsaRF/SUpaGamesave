@@ -1,0 +1,66 @@
+name: Build & Release SaveFinder
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Inject Google OAuth credentials secret (if configured)
+        shell: pwsh
+        env:
+          GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
+        run: |
+          if ($env:GOOGLE_CREDENTIALS_JSON) {
+            Set-Content -Path "save_finder\credentials.json" -Value $env:GOOGLE_CREDENTIALS_JSON -Encoding UTF8
+            Write-Host "Injected save_finder/credentials.json from repository secret."
+          } else {
+            Write-Host "No GOOGLE_CREDENTIALS_JSON secret set — building without bundled credentials.json."
+          }
+
+      - name: Build with PyInstaller
+        run: pyinstaller --noconfirm SaveFinder.spec
+
+      - name: Package SaveFinder.zip
+        shell: pwsh
+        run: |
+          if (Test-Path "dist\SaveFinder\token.json") { Remove-Item "dist\SaveFinder\token.json" -Force }
+          if (Test-Path "dist\SaveFinder\_internal\token.json") { Remove-Item "dist\SaveFinder\_internal\token.json" -Force }
+          Compress-Archive -Path "dist\SaveFinder\*" -DestinationPath "dist\SaveFinder.zip" -Force
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: SaveFinder ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: dist/SaveFinder.zip

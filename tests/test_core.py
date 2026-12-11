@@ -10,6 +10,7 @@ from pathlib import Path
 from save_finder.game_detector import detect_game_root_from_exe
 from save_finder.game_icons import clean_profile_name_for_search
 from save_finder.qt_ui.main_window import _format_backup_label as format_backup_label
+from save_finder.updater import is_newer_version, parse_release_payload, parse_version
 from save_finder.hashing import (
     compute_directory_tree_hash,
     compute_save_location_id,
@@ -351,6 +352,30 @@ class TestSaveFinderCore(unittest.TestCase):
                 os.path.normcase(detect_game_root_from_exe(str(retro_exe), is_fullscreen=True, steam_common_roots=[]) or ""),
                 os.path.normcase(str(retro_root)),
             )
+
+    def test_updater_version_and_release_parsing(self):
+        self.assertEqual(parse_version("v1.2.10"), (1, 2, 10))
+        self.assertTrue(is_newer_version("v1.0.1", "1.0.0"))
+        self.assertTrue(is_newer_version("v1.10.0", "1.2.9"))
+        self.assertFalse(is_newer_version("v1.0.0", "1.0.0"))
+        self.assertFalse(is_newer_version("v0.9.9", "1.0.0"))
+
+        payload = {
+            "tag_name": "v1.1.0",
+            "body": "Added auto-updater!",
+            "html_url": "https://github.com/BolsaRF/SUpaGamesave/releases/tag/v1.1.0",
+            "assets": [
+                {
+                    "name": "SaveFinder.zip",
+                    "browser_download_url": "https://example.com/SaveFinder.zip",
+                }
+            ],
+        }
+        parsed = parse_release_payload(payload, current_version="1.0.0")
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["version"], "1.1.0")
+        self.assertEqual(parsed["download_url"], "https://example.com/SaveFinder.zip")
+        self.assertIsNone(parse_release_payload(payload, current_version="1.1.0"))
 
 
 if __name__ == "__main__":

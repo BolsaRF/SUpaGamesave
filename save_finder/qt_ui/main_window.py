@@ -60,6 +60,7 @@ if __package__ is None or __package__ == "":
     if _PROJECT_ROOT not in sys.path:
         sys.path.insert(0, _PROJECT_ROOT)
 
+from save_finder import __version__
 from save_finder.app_config import (
     APP_SETTINGS_AUTO_BACKUP,
     APP_SETTINGS_CLEAN_RESTORE,
@@ -122,6 +123,12 @@ from save_finder.storage_local import (
     localfs_backups_root,
     restore_backup_zip as localfs_restore_backup_zip,
     upload_backup_zip as localfs_upload_backup_zip,
+)
+from save_finder.updater import (
+    check_for_update,
+    download_and_stage_frozen_update,
+    launch_updater_script,
+    run_git_pull_update,
 )
 from save_finder.zip_manifest import (
     GOOGLE_DRIVE_MANIFEST_NAME,
@@ -363,6 +370,9 @@ class SaveFinderWindow(QMainWindow):
     _sig_icon_ready = Signal(str, str)
     _sig_tray_notify = Signal(str, str)
     _sig_game_detect_results = Signal(str, list)
+    _sig_drive_auth_prompt = Signal()
+    _sig_update_check_done = Signal(object, bool, str)
+    _sig_update_staged = Signal(str)
 
     _GENERIC_SAVE_CONTAINER_NAMES = {
         "save", "saves", "savefile", "savefiles", "save data", "savedata",
@@ -400,6 +410,7 @@ class SaveFinderWindow(QMainWindow):
         )
         self._drive_connected = False
         self._drive_offline = False
+        self._auth_prompt_shown = False
         self._last_offline_log_ts = 0.0
         self._last_backup_time: str | None = None
         self._quitting = False
@@ -490,6 +501,7 @@ class SaveFinderWindow(QMainWindow):
 
         QTimer.singleShot(300, lambda: self.refresh_profiles_ui(full_rescan=True, interactive=False))
         QTimer.singleShot(1500, self._refresh_auto_backup_targets_if_enabled)
+        QTimer.singleShot(8000, lambda: self.check_for_updates_async(silent=True))
 
     # =========================================================================
     # UI CONSTRUCTION
@@ -538,8 +550,12 @@ class SaveFinderWindow(QMainWindow):
         tools_menu.addAction(act_manifest)
 
         help_menu = mb.addMenu("Help")
+        act_update = QAction("Check for Updates...", self)
+        act_update.triggered.connect(lambda: self.check_for_updates_async(silent=False))
         act_about = QAction("About SaveFinder", self)
         act_about.triggered.connect(self._show_about)
+        help_menu.addAction(act_update)
+        help_menu.addSeparator()
         help_menu.addAction(act_about)
 
     def _build_ui(self):
@@ -857,6 +873,9 @@ class SaveFinderWindow(QMainWindow):
         self._sig_icon_ready.connect(self._on_profile_icon_ready)
         self._sig_tray_notify.connect(self._show_tray_notification)
         self._sig_game_detect_results.connect(self._handle_detected_game_results)
+        self._sig_drive_auth_prompt.connect(self._prompt_drive_sign_in)
+        self._sig_update_check_done.connect(self._on_update_check_done)
+        self._sig_update_staged.connect(self._on_update_staged)
 
     # =========================================================================
     # LOGGING, PROGRESS & STATUS
@@ -1150,11 +1169,117 @@ class SaveFinderWindow(QMainWindow):
         QMessageBox.about(
             self,
             "About SaveFinder",
-            "<b>Universal Game Save Finder & Backup</b><br><br>"
+            f"<b>Universal Game Save Finder &amp; Backup</b> (v{__version__})<br><br>"
             "Scans game directories (with Ludusavi manifest + emulator/heuristic detection) "
             "and manages deduplicated save backups on Google Drive or local disk.<br><br>"
             "Built with PySide6 (Qt 6).",
         )
+
+    def check_for_updates_async(self, silent: bool = False):
+        if not silent:
+            self._append_log("INFO", f"[UPDATE] Checking GitHub Releases (current: v{__version__})...\n")
+
+        def _worker():
+            try:
+                info = check_for_update(current_version=__version__)
+                self._sig_update_check_done.emit(info, silent, "")
+            except Exception as e:
+                self._sig_update_check_done.emit(None, silent, str(e))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_update_check_done(self, info, silent: bool, error: str):
+        if error:
+            if not silent:
+                self._append_log("WARN", f"[UPDATE] Could not check for updates: {error}\n")
+                QMessageBox.warning(self, "Update Check Failed", f"Could not check for updates:\n{error}")
+            return
+
+        if not info:
+            if not silent:
+                self._append_log("SUCCESS", f"[UPDATE] You are on the latest version (v{__version__}).\n")
+                QMessageBox.information(
+                    self,
+                    "Up to Date",
+                    f"SaveFinder v{__version__} is already the latest version.",
+                )
+            return
+
+        new_ver = info["version"]
+        notes = (info.get("notes") or "").strip()
+        preview = (notes[:360] + "...") if len(notes) > 360 else notes
+
+        box = QMessageBox(self)
+        box.setWindowTitle("Update Available")
+        box.setIcon(QMessageBox.Information)
+        box.setText(f"SaveFinder v{new_ver} is available! (Current: v{__version__})")
+        if preview:
+            box.setInformativeText(preview)
+
+        is_frozen = getattr(sys, "frozen", False)
+        if is_frozen and info.get("download_url"):
+            btn_install = box.addButton("Download & Install", QMessageBox.AcceptRole)
+            btn_web = box.addButton("View on GitHub", QMessageBox.ActionRole)
+        elif not is_frozen:
+            btn_install = box.addButton("Git Pull Update", QMessageBox.AcceptRole)
+            btn_web = box.addButton("View on GitHub", QMessageBox.ActionRole)
+        else:
+            btn_install = None
+            btn_web = box.addButton("Open Download Page", QMessageBox.AcceptRole)
+
+        box.addButton("Later", QMessageBox.RejectRole)
+        if btn_install is not None:
+            box.setDefaultButton(btn_install)
+        box.exec()
+
+        clicked = box.clickedButton()
+        if clicked == btn_web:
+            webbrowser.open(info["html_url"])
+        elif btn_install is not None and clicked == btn_install:
+            if is_frozen:
+                self._start_frozen_update(info["download_url"], new_ver)
+            else:
+                self._start_source_git_pull()
+
+    def _start_frozen_update(self, download_url: str, new_ver: str):
+        self._append_log("INFO", f"[UPDATE] Downloading SaveFinder v{new_ver}...\n")
+        self._sig_progress.emit(f"Downloading SaveFinder v{new_ver}...", 0.05)
+
+        def _worker():
+            try:
+                bat_path = download_and_stage_frozen_update(
+                    download_url,
+                    progress_callback=lambda lbl, frac: self._sig_progress.emit(lbl, frac),
+                )
+                self._sig_update_staged.emit(bat_path)
+            except Exception as e:
+                self.emit_log("ERROR", f"[UPDATE] Failed to download update: {e}\n")
+                self._sig_progress_reset.emit()
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_update_staged(self, bat_path: str):
+        self._reset_progress()
+        self._append_log("SUCCESS", "[UPDATE] Update ready — restarting SaveFinder...\n")
+        self._save_window_state()
+        self._quitting = True
+        self._stop_watches()
+        self._tray.hide()
+        launch_updater_script(bat_path)
+        QTimer.singleShot(100, QApplication.quit)
+
+    def _start_source_git_pull(self):
+        repo_dir = os.path.abspath(os.path.join(get_app_dir(), ".."))
+        self._append_log("INFO", "[UPDATE] Running git pull...\n")
+
+        def _worker():
+            ok, out = run_git_pull_update(repo_dir)
+            if ok:
+                self.emit_log("SUCCESS", f"[UPDATE] git pull succeeded:\n{out}\nRestart SaveFinder to apply.\n")
+            else:
+                self.emit_log("ERROR", f"[UPDATE] git pull failed:\n{out}\n")
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     # =========================================================================
     # RESULTS PANEL & SCANNING
@@ -1476,6 +1601,7 @@ class SaveFinderWindow(QMainWindow):
                 self._log_offline_throttled("profile sync")
             except DriveAuthRequiredError as e:
                 self.emit_log("WARN", f"[DRIVE] {e}\n")
+                self._sig_drive_auth_prompt.emit()
             except Exception as e:
                 self.emit_log("ERROR", f"[ERROR] Profiles refresh failed: {e}\n")
             finally:
@@ -1483,6 +1609,40 @@ class SaveFinderWindow(QMainWindow):
                 self._sig_progress_reset.emit()
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _prompt_drive_sign_in(self):
+        """Show a one-time welcome prompt when Drive mode has no token.json yet."""
+        if self._auth_prompt_shown or self.storage_backend != "drive":
+            return
+        self._auth_prompt_shown = True
+
+        box = QMessageBox(self)
+        box.setWindowTitle("Connect to Google Drive")
+        box.setIcon(QMessageBox.Question)
+        box.setText("SaveFinder is not signed in to Google Drive yet.")
+        box.setInformativeText(
+            "Sign in with your Google account now to enable cloud save backups, "
+            "or switch to Local storage."
+        )
+        btn_signin = box.addButton("Sign In Now", QMessageBox.AcceptRole)
+        btn_local = box.addButton("Use Local Storage", QMessageBox.ActionRole)
+        box.addButton("Later", QMessageBox.RejectRole)
+        box.setDefaultButton(btn_signin)
+        box.exec()
+
+        clicked = box.clickedButton()
+        if clicked == btn_signin:
+            self.refresh_profiles_ui(full_rescan=True, interactive=True)
+        elif clicked == btn_local:
+            self.storage_backend = "local"
+            save_setting(self._settings_path, APP_SETTINGS_STORAGE_BACKEND, "local")
+            self._cached_profile_info = None
+            self._cached_app_folder_id = None
+            self._drive_connected = False
+            self._drive_offline = False
+            self._update_status_bar()
+            self.refresh_profiles_ui(full_rescan=True)
+            self._append_log("INFO", "[INFO] Switched storage backend to Local.\n")
 
     def _render_profiles_ui(self, profile_info: list, managed_games: list, result_paths, selected_backups: list):
         self._all_profile_info = profile_info or []
