@@ -2,6 +2,7 @@
 rem Build script for SaveFinder (Windows)
 rem Creates (if needed) a venv, installs deps and runs PyInstaller in onedir mode.
 setlocal
+taskkill /F /IM SaveFinder.exe >nul 2>&1
 if not exist .venv (
     python -m venv .venv
 )

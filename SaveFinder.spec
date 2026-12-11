@@ -21,18 +21,26 @@ _DISCOVERY_DOCS_DIR = googleapiclient.discovery_cache.DISCOVERY_DOC_DIR
 _site_packages = os.path.dirname(os.path.dirname(_cffi_pkg_file))
 _cffi_backend = os.path.join(_site_packages, "_cffi_backend*.pyd")
 
+_extra_datas = [
+    ('save_finder\\qt_ui\\check.svg', 'save_finder/qt_ui'),
+    (_DISCOVERY_DOCS_DIR, 'googleapiclient/discovery_cache/documents'),
+]
+
+# Bundle credentials.json if present (checking save_finder/ first, then repo
+# root). Intentionally do NOT bundle token.json — it is generated fresh on
+# first sign-in so an old project's token never overrides a new credentials.json.
+for _candidate in (os.path.join('save_finder', 'credentials.json'), 'credentials.json'):
+    if os.path.isfile(_candidate):
+        _extra_datas.append((_candidate, '.'))
+        break
+
 a = Analysis(
     ['save_finder\\qt_ui\\main_window.py'],
     pathex=[],
     binaries=[
         (_cffi_backend, '.'),
     ],
-    datas=[
-        ('credentials.json', '.'),
-        ('token.json', '.'),
-        ('save_finder\\qt_ui\\check.svg', 'save_finder/qt_ui'),
-        (_DISCOVERY_DOCS_DIR, 'googleapiclient/discovery_cache/documents'),
-    ],
+    datas=_extra_datas,
     hiddenimports=[
         'cffi',
         '_cffi_backend',

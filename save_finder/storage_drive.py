@@ -151,16 +151,40 @@ def drive_get_credentials(log_callback=None, interactive: bool = True):
 
     script_dir = _get_script_dir()
     creds_path = os.path.join(script_dir, GOOGLE_OAUTH_CLIENT_SECRETS_FILE)
+    if not os.path.exists(creds_path) and getattr(sys, "frozen", False):
+        bundled_creds = os.path.join(getattr(sys, "_MEIPASS", script_dir), GOOGLE_OAUTH_CLIENT_SECRETS_FILE)
+        if os.path.exists(bundled_creds):
+            creds_path = bundled_creds
     token_path = os.path.join(script_dir, GOOGLE_OAUTH_TOKEN_FILE)
 
     with _OAUTH_LOCK:
         if log_callback:
             log_callback("[DRIVE] Loading/creating Google credentials...\n")
 
+        expected_client_id = None
+        if os.path.exists(creds_path):
+            try:
+                with open(creds_path, "r", encoding="utf-8") as cf:
+                    cdata = json.load(cf)
+                expected_client_id = (cdata.get("installed") or cdata.get("web") or {}).get("client_id")
+            except Exception:
+                expected_client_id = None
+
         creds = None
         if os.path.exists(token_path):
             try:
                 creds = Credentials.from_authorized_user_file(token_path, GOOGLE_DRIVE_SCOPES)
+                # If credentials.json was swapped to a new Google Cloud project,
+                # or the required OAuth scopes changed, discard the old token
+                # so we sign in cleanly with the updated config.
+                if expected_client_id and getattr(creds, "client_id", None) and creds.client_id != expected_client_id:
+                    if log_callback:
+                        log_callback("[DRIVE] Detected new credentials.json — re-authenticating...\n")
+                    creds = None
+                elif creds is not None and not creds.has_scopes(GOOGLE_DRIVE_SCOPES):
+                    if log_callback:
+                        log_callback("[DRIVE] OAuth scopes changed — re-authenticating...\n")
+                    creds = None
             except Exception:
                 creds = None
 
