@@ -285,7 +285,7 @@ def get_foreground_process_info() -> tuple[int | None, str | None, bool]:
                     mw = user32.GetSystemMetrics(0)
                     mh = user32.GetSystemMetrics(1)
 
-                if mw > 0 and mh > 0 and w >= mw - 8 and h >= mh - 8:
+                if mw > 0 and mh > 0 and w >= mw - 24 and h >= mh - 64:
                     is_fullscreen = True
         except Exception:
             pass

@@ -533,16 +533,30 @@ def run_save_finder(game_directory, log_callback, success_callback, use_ludusavi
     # seen for each unique path before filtering/sorting.
     path_scores = {}
     for path, score in verified_save_directories:
-        path_scores[path] = max(path_scores.get(path, 0), score)
-    consolidated_saves = sorted(path_scores.items(), key=lambda x: x[1], reverse=True)
+        norm = os.path.normpath(path)
+        path_scores[norm] = max(path_scores.get(norm, 0), score)
+
+    # If we already have at least one high-confidence match (Ludusavi=110,
+    # exact AppID=100, named emu=98, cached ID=95, content match=90, or strong
+    # keyword+save match>=80), drop the low-confidence unmatched numeric ID
+    # fallback guesses (scores 35-36) so unrelated Steam/Goldberg games don't
+    # clutter the results list.
+    has_high_confidence = any(sc >= 80 for sc in path_scores.values()) or bool(local_save_folders)
+    if has_high_confidence:
+        path_scores = {p: sc for p, sc in path_scores.items() if sc >= 40}
+
+    # Sort by highest score first, then shortest path first so parent folders
+    # (e.g. .../Anomalith) subsume redundant child entries (e.g. .../Anomalith/com.unity.addressables).
+    consolidated_saves = sorted(path_scores.items(), key=lambda x: (-x[1], len(x[0])))
 
     # --- SUBFOLDER FILTERING ---
-    # Remove paths that are subdirectories of other, higher-scoring paths.
+    # Remove paths that are subdirectories of other, equal-or-higher-scoring paths.
     final_roots = []
     for path, score in consolidated_saves:
+        path_norm = os.path.normcase(path)
         is_subpath = False
         for root_path, _ in final_roots:
-            if path.startswith(root_path + os.sep):
+            if path_norm.startswith(os.path.normcase(root_path) + os.sep):
                 is_subpath = True
                 break
         if not is_subpath:
@@ -565,7 +579,8 @@ def run_save_finder(game_directory, log_callback, success_callback, use_ludusavi
                 final_return_paths.append(ue_save)
 
     if final_return_paths:
-        success_callback(list(set(final_return_paths)))
+        # Preserve score-sorted order (dict.fromkeys instead of set, which scrambled results!)
+        success_callback(list(dict.fromkeys(final_return_paths)))
     else:
         log_callback(
             "\n[FAILED] No legitimate game save data profiles cleared the verification criteria.\n"
