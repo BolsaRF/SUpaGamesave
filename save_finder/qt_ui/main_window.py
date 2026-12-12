@@ -1218,7 +1218,7 @@ class SaveFinderWindow(QMainWindow):
 
         is_frozen = getattr(sys, "frozen", False)
         if is_frozen and info.get("download_url"):
-            btn_install = box.addButton("Download & Install", QMessageBox.AcceptRole)
+            btn_install = box.addButton("Download && Install", QMessageBox.AcceptRole)
             btn_web = box.addButton("View on GitHub", QMessageBox.ActionRole)
         elif not is_frozen:
             btn_install = box.addButton("Git Pull Update", QMessageBox.AcceptRole)

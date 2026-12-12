@@ -150,17 +150,22 @@ def download_and_stage_frozen_update(download_url: str, progress_callback=None) 
     bat_path = os.path.join(staging_root, "apply_update.bat")
     # Preserve user runtime files (token.json, save_finder.ini, icon_cache, backups, caches)
     # by only copying new SaveFinder.exe and _internal/ over the existing install folder.
+    # Use `ping` instead of `timeout` (timeout fails in detached/non-interactive shells)
+    # and clear PyInstaller env vars before relaunching SaveFinder.exe.
     bat_script = f"""@echo off
-timeout /t 2 /nobreak >nul
+ping 127.0.0.1 -n 3 >nul
 taskkill /F /IM SaveFinder.exe >nul 2>&1
-timeout /t 1 /nobreak >nul
+ping 127.0.0.1 -n 2 >nul
 if exist "{new_root}\\SaveFinder.exe" (
     copy /Y "{new_root}\\SaveFinder.exe" "{app_dir}\\" >nul
 )
 if exist "{new_root}\\_internal" (
     xcopy /E /I /Q /Y "{new_root}\\_internal" "{app_dir}\\_internal" >nul
 )
-start "" "{exe_path}"
+set _MEIPASS=
+set _MEIPASS2=
+start "" /D "{app_dir}" "{exe_path}"
+ping 127.0.0.1 -n 2 >nul
 rmdir /S /Q "{staging_root}" >nul 2>&1
 """
     with open(bat_path, "w", encoding="utf-8") as bf:
@@ -171,8 +176,8 @@ rmdir /S /Q "{staging_root}" >nul 2>&1
 
 def launch_updater_script(bat_path: str):
     """Spawn the detached updater .bat so the current process can exit immediately."""
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
-    subprocess.Popen(["cmd", "/c", bat_path], creationflags=creationflags)
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    subprocess.Popen(["cmd", "/c", bat_path], creationflags=creationflags, close_fds=True)
 
 
 def run_git_pull_update(repo_dir: str) -> tuple[bool, str]:
