@@ -77,6 +77,7 @@ from save_finder.app_config import (
     APP_SETTINGS_TEMP_DIR,
     APP_SETTINGS_TRAY_NOTIFICATIONS,
     APP_SETTINGS_WINDOW_GEOMETRY,
+    _resolve_windowless_python,
     get_app_dir,
     load_setting,
     save_setting,
@@ -419,6 +420,7 @@ class SaveFinderWindow(QMainWindow):
     _sig_drive_auth_prompt = Signal()
     _sig_update_check_done = Signal(object, bool, str)
     _sig_update_staged = Signal(str)
+    _sig_restart_app = Signal()
     _sig_prelaunch_check_done = Signal(str, dict, object)
     _sig_launch_game_now = Signal(str, dict)
 
@@ -935,6 +937,7 @@ class SaveFinderWindow(QMainWindow):
         self._sig_drive_auth_prompt.connect(self._prompt_drive_sign_in)
         self._sig_update_check_done.connect(self._on_update_check_done)
         self._sig_update_staged.connect(self._on_update_staged)
+        self._sig_restart_app.connect(self._restart_self)
         self._sig_prelaunch_check_done.connect(self._on_prelaunch_check_done)
         self._sig_launch_game_now.connect(self._execute_game_launch)
 
@@ -1319,6 +1322,18 @@ class SaveFinderWindow(QMainWindow):
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _release_single_instance_lock(self):
+        srv = getattr(self, "_ipc_server", None)
+        if srv is not None:
+            try:
+                srv.close()
+            except Exception:
+                pass
+        try:
+            QLocalServer.removeServer(_SINGLE_INSTANCE_SERVER_NAME)
+        except Exception:
+            pass
+
     def _on_update_staged(self, bat_path: str):
         self._reset_progress()
         self._append_log("SUCCESS", "[UPDATE] Update ready — restarting SaveFinder...\n")
@@ -1326,7 +1341,43 @@ class SaveFinderWindow(QMainWindow):
         self._quitting = True
         self._stop_watches()
         self._tray.hide()
+        self._release_single_instance_lock()
         launch_updater_script(bat_path)
+        QTimer.singleShot(100, QApplication.quit)
+
+    def _restart_self(self):
+        """Cleanly relaunch SaveFinder (used after a source-mode git pull update)."""
+        self._append_log("SUCCESS", "[UPDATE] Restarting SaveFinder to apply update...\n")
+        self._save_window_state()
+        self._quitting = True
+        self._stop_watches()
+        self._tray.hide()
+        self._release_single_instance_lock()
+
+        try:
+            extra_args = [a for a in sys.argv[1:] if a != "--minimized"]
+            if getattr(sys, "frozen", False):
+                cmd = [os.path.abspath(sys.executable)] + extra_args
+                cwd = get_app_dir()
+            else:
+                py_exe = _resolve_windowless_python(os.path.abspath(sys.executable))
+                entry_script = os.path.abspath(sys.argv[0])
+                cmd = [py_exe, entry_script] + extra_args
+                cwd = os.path.dirname(entry_script) or None
+
+            creationflags = 0
+            if os.name == "nt":
+                creationflags = (
+                    getattr(subprocess, "DETACHED_PROCESS", 0)
+                    | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                )
+            subprocess.Popen(cmd, cwd=cwd, creationflags=creationflags, close_fds=True)
+        except Exception as e:
+            self._append_log("ERROR", f"[UPDATE] Could not relaunch automatically: {e}\n")
+            self._quitting = False
+            self._tray.show()
+            return
+
         QTimer.singleShot(100, QApplication.quit)
 
     def _start_source_git_pull(self):
@@ -1336,7 +1387,8 @@ class SaveFinderWindow(QMainWindow):
         def _worker():
             ok, out = run_git_pull_update(repo_dir)
             if ok:
-                self.emit_log("SUCCESS", f"[UPDATE] git pull succeeded:\n{out}\nRestart SaveFinder to apply.\n")
+                self.emit_log("SUCCESS", f"[UPDATE] git pull succeeded:\n{out}\n")
+                self._sig_restart_app.emit()
             else:
                 self.emit_log("ERROR", f"[UPDATE] git pull failed:\n{out}\n")
 
@@ -3081,6 +3133,7 @@ def main():
 
         ipc_server.newConnection.connect(_on_ipc_connection)
         ipc_server.listen(_SINGLE_INSTANCE_SERVER_NAME)
+        window._ipc_server = ipc_server
         app.aboutToQuit.connect(ipc_server.close)
 
         if start_minimized:
