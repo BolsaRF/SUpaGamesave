@@ -12,7 +12,7 @@ import threading
 import time
 import webbrowser
 import zipfile
-from datetime import datetime
+from datetime import datetime, timezone
 
 from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QIcon, QTextCharFormat, QTextCursor
@@ -90,6 +90,12 @@ from save_finder.hashing import (
 )
 from save_finder.game_detector import GameSessionTracker
 from save_finder.game_icons import fetch_profile_icon, get_cached_icon_path, set_custom_profile_icon
+from save_finder.game_launchers import (
+    find_best_game_exe,
+    get_launcher,
+    launch_game_entry,
+    set_exe_launcher,
+)
 from save_finder.ludusavi import refresh_manifest_index
 from save_finder.qt_ui.cover_picker_dialog import CoverPickerDialog
 from save_finder.qt_ui.settings_dialog import SettingsDialog
@@ -373,6 +379,8 @@ class SaveFinderWindow(QMainWindow):
     _sig_drive_auth_prompt = Signal()
     _sig_update_check_done = Signal(object, bool, str)
     _sig_update_staged = Signal(str)
+    _sig_prelaunch_check_done = Signal(str, dict, object)
+    _sig_launch_game_now = Signal(str, dict)
 
     _GENERIC_SAVE_CONTAINER_NAMES = {
         "save", "saves", "savefile", "savefiles", "save data", "savedata",
@@ -732,6 +740,12 @@ class SaveFinderWindow(QMainWindow):
         prof_ctrl = QHBoxLayout()
         prof_ctrl.setSpacing(6)
 
+        play_btn = QPushButton("Play")
+        play_btn.setObjectName("SmallBtn")
+        play_btn.setIcon(svg_icon("play", 13))
+        play_btn.setToolTip("Launch selected game (with pre-launch cloud save check)")
+        play_btn.clicked.connect(self.play_selected_profile)
+
         refresh_btn = QPushButton("Refresh")
         refresh_btn.setObjectName("SmallBtn")
         refresh_btn.setIcon(svg_icon("refresh", 13))
@@ -756,6 +770,7 @@ class SaveFinderWindow(QMainWindow):
         self.auto_backup_cb.setChecked(self._auto_backup_enabled)
         self.auto_backup_cb.toggled.connect(self._on_auto_backup_toggled)
 
+        prof_ctrl.addWidget(play_btn)
         prof_ctrl.addWidget(refresh_btn)
         prof_ctrl.addWidget(add_prof_btn)
         prof_ctrl.addWidget(del_prof_btn)
@@ -791,6 +806,7 @@ class SaveFinderWindow(QMainWindow):
         self.profiles_list.setContextMenuPolicy(Qt.CustomContextMenu)
         self.profiles_list.customContextMenuRequested.connect(self._show_profile_context_menu)
         self.profiles_list.itemClicked.connect(self._on_profile_item_clicked)
+        self.profiles_list.itemDoubleClicked.connect(self._on_profile_item_double_clicked)
         self._apply_profile_view_mode_style()
         prof_lay.addWidget(self.profiles_list, 3)
 
@@ -876,6 +892,8 @@ class SaveFinderWindow(QMainWindow):
         self._sig_drive_auth_prompt.connect(self._prompt_drive_sign_in)
         self._sig_update_check_done.connect(self._on_update_check_done)
         self._sig_update_staged.connect(self._on_update_staged)
+        self._sig_prelaunch_check_done.connect(self._on_prelaunch_check_done)
+        self._sig_launch_game_now.connect(self._execute_game_launch)
 
     # =========================================================================
     # LOGGING, PROGRESS & STATUS
@@ -1391,6 +1409,17 @@ class SaveFinderWindow(QMainWindow):
 
                 profile_to_ensure = self.selected_profile_name or candidate
 
+                if get_launcher(profile_to_ensure) is None:
+                    scanned_dir = self.path_entry.text().strip()
+                    if scanned_dir and os.path.isdir(scanned_dir):
+                        best_exe = find_best_game_exe(scanned_dir)
+                        if best_exe:
+                            try:
+                                entry = set_exe_launcher(profile_to_ensure, best_exe)
+                                self._append_log("INFO", f"[INFO] Linked executable for '{profile_to_ensure}': {entry['label']}\n")
+                            except Exception:
+                                pass
+
                 def _ensure_profile():
                     try:
                         if self.storage_backend == "drive" and _drive_enabled():
@@ -1769,6 +1798,14 @@ class SaveFinderWindow(QMainWindow):
         save_setting(self._settings_path, APP_SETTINGS_SELECTED_PROFILE, name)
         self.refresh_profiles_ui(full_rescan=False)
 
+    def _on_profile_item_double_clicked(self, item: QListWidgetItem):
+        name = item.data(Qt.UserRole)
+        if not name:
+            return
+        self.selected_profile_name = name
+        save_setting(self._settings_path, APP_SETTINGS_SELECTED_PROFILE, name)
+        self.play_profile(name)
+
     def _find_save_paths_for_profile(self, profile_name: str) -> list[str]:
         paths = [p for p, pr in self._auto_backup_targets.items() if pr == profile_name and os.path.isdir(p)]
         if not paths and profile_name == self.selected_profile_name:
@@ -1790,17 +1827,22 @@ class SaveFinderWindow(QMainWindow):
             self.refresh_profiles_ui(full_rescan=False)
 
         menu = QMenu(self)
+        act_play = menu.addAction(svg_icon("play", 14), "Play Game")
+        menu.addSeparator()
         act_backup = menu.addAction(svg_icon("backup", 14), "Backup Now")
         act_restore = menu.addAction(svg_icon("restore", 14), "Restore Latest")
         act_open_save = menu.addAction(svg_icon("folder", 14), "Open Save Folder")
         act_open_prof = menu.addAction(svg_icon("folder", 14), "Open Profile in Storage")
         menu.addSeparator()
         act_icon = menu.addAction(svg_icon("settings", 14), "Change Cover...")
+        act_set_exe = menu.addAction(svg_icon("folder", 14), "Set Game Executable...")
         menu.addSeparator()
         act_delete = menu.addAction(svg_icon("trash", 14), "Delete Profile")
 
         chosen = menu.exec(self.profiles_list.viewport().mapToGlobal(pos))
-        if chosen == act_backup:
+        if chosen == act_play:
+            self.play_profile(profile_name)
+        elif chosen == act_backup:
             self._backup_profile_now(profile_name)
         elif chosen == act_restore:
             self._restore_profile_latest(profile_name)
@@ -1814,8 +1856,192 @@ class SaveFinderWindow(QMainWindow):
             self._open_selected_profile_folder()
         elif chosen == act_icon:
             self._set_custom_icon_for_profile(profile_name)
+        elif chosen == act_set_exe:
+            self._set_game_executable_for_profile(profile_name)
         elif chosen == act_delete:
             self.delete_selected_profile_ui()
+
+    def play_selected_profile(self):
+        if not self.selected_profile_name:
+            self._append_log("WARN", "[WARN] Select a profile first.\n")
+            return
+        self.play_profile(self.selected_profile_name)
+
+    def _set_game_executable_for_profile(self, profile_name: str) -> dict | None:
+        exe_path, _ = QFileDialog.getOpenFileName(
+            self,
+            f"Select Game Executable for {profile_name}",
+            "",
+            "Executables (*.exe);;All Files (*.*)",
+        )
+        if not exe_path:
+            return None
+        try:
+            entry = set_exe_launcher(profile_name, exe_path)
+            self._append_log("INFO", f"[INFO] Linked executable for '{profile_name}': {entry['label']}\n")
+            return entry
+        except Exception as e:
+            self._append_log("ERROR", f"[ERROR] Could not link executable: {e}\n")
+            return None
+
+    @staticmethod
+    def _get_directory_latest_mtime(root_path: str) -> float:
+        latest = 0.0
+        for current_root, _dirs, files in os.walk(root_path):
+            for fn in files:
+                try:
+                    mt = os.path.getmtime(os.path.join(current_root, fn))
+                    if mt > latest:
+                        latest = mt
+                except Exception:
+                    pass
+        return latest
+
+    @staticmethod
+    def _parse_modified_time_epoch(modified_time: str | None) -> float:
+        if not modified_time:
+            return 0.0
+        try:
+            s = str(modified_time).strip()
+            if s.endswith("Z"):
+                s = s[:-1] + "+00:00"
+            dt = datetime.fromisoformat(s)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except Exception:
+            return 0.0
+
+    def play_profile(self, profile_name: str):
+        entry = get_launcher(profile_name)
+        if entry is None:
+            entry = self._set_game_executable_for_profile(profile_name)
+            if entry is None:
+                return
+
+        paths = self._find_save_paths_for_profile(profile_name)
+        if not paths or (self.storage_backend == "drive" and self._drive_offline):
+            self._execute_game_launch(profile_name, entry)
+            return
+
+        local_dir = paths[0]
+        save_root = self._detected_save_root_name(local_dir)
+        self._append_log("INFO", f"[PLAY] Checking for newer cloud save before launching '{profile_name}'...\n")
+
+        def _check_worker():
+            sync_info = None
+            try:
+                local_hash12 = compute_directory_tree_hash(local_dir)[:ZIP_SHA256_PREFIX_LEN]
+                local_mtime = self._get_directory_latest_mtime(local_dir)
+
+                if self.storage_backend == "drive":
+                    if not _drive_enabled():
+                        self._sig_prelaunch_check_done.emit(profile_name, entry, None)
+                        return
+                    creds = drive_get_credentials(interactive=False)
+                    service = drive_get_service(creds)
+                    app_id = self._cached_app_folder_id or drive_get_or_create_app_folder(service)
+                    self._cached_app_folder_id = app_id
+                    prof_id = drive_get_or_create_profile_folder(service, app_id, profile_name)
+                    backups = drive_list_profile_backups(service, prof_id, save_root=save_root)
+                else:
+                    prof_id = localfs_get_or_create_profile_folder(self.local_backups_root, profile_name)
+                    backups = localfs_list_profile_backups(prof_id, save_root=save_root)
+
+                newest = _pick_newest_by_modifiedTime(backups)
+                if newest:
+                    parsed = parse_zip_name_for_fields(str(newest.get("name", "")))
+                    cloud_sha12 = parsed.get("sha12")
+                    cloud_mtime = self._parse_modified_time_epoch(newest.get("modifiedTime"))
+                    if cloud_sha12 and cloud_sha12 != local_hash12 and cloud_mtime > local_mtime + 5.0:
+                        sync_info = {
+                            "backup": newest,
+                            "local_dir": local_dir,
+                            "label": _format_backup_label(newest),
+                        }
+            except (DriveOfflineError, DriveAuthRequiredError):
+                sync_info = None
+            except Exception:
+                sync_info = None
+
+            self._sig_prelaunch_check_done.emit(profile_name, entry, sync_info)
+
+        threading.Thread(target=_check_worker, daemon=True).start()
+
+    def _on_prelaunch_check_done(self, profile_name: str, entry: dict, sync_info):
+        if sync_info is None:
+            self._execute_game_launch(profile_name, entry)
+            return
+
+        box = QMessageBox(self)
+        box.setWindowTitle("Newer Cloud Save Available")
+        box.setIcon(QMessageBox.Question)
+        box.setText(f"A newer backup was found for '{profile_name}':\n{sync_info['label']}")
+        box.setInformativeText("Restore this backup before launching the game?")
+        btn_restore = box.addButton("Restore && Play", QMessageBox.AcceptRole)
+        btn_skip = box.addButton("Play Without Restoring", QMessageBox.ActionRole)
+        box.addButton("Cancel", QMessageBox.RejectRole)
+        box.setDefaultButton(btn_restore)
+        box.exec()
+
+        clicked = box.clickedButton()
+        if clicked == btn_skip:
+            self._execute_game_launch(profile_name, entry)
+            return
+        if clicked != btn_restore:
+            return
+
+        backup_entry = sync_info["backup"]
+        target_dir = sync_info["local_dir"]
+        abs_target = os.path.abspath(target_dir)
+        self._restore_in_progress.add(abs_target)
+        self._append_log("INFO", f"[PLAY] Restoring newer save for '{profile_name}' before launch...\n")
+
+        def _restore_and_launch():
+            try:
+                if os.path.isdir(target_dir) and os.listdir(target_dir):
+                    sr = self._detected_save_root_name(target_dir)
+                    self.emit_log("INFO", f"[SAFETY] Backing up current state of '{target_dir}' before restoring...\n")
+                    self._backup_worker(target_dir, profile_name, sr, skip_cleanup=True, interactive=False)
+
+                if self.storage_backend == "drive":
+                    creds = drive_get_credentials(interactive=False)
+                    service = drive_get_service(creds)
+                    res = drive_restore_backup_zip(
+                        service,
+                        backup_entry["id"],
+                        target_dir,
+                        temp_dir=self._active_temp_dir(),
+                        clean_target=self.clean_restore_enabled,
+                    )
+                else:
+                    res = localfs_restore_backup_zip(
+                        str(backup_entry["id"]),
+                        target_dir,
+                        temp_dir=self._active_temp_dir(),
+                        clean_target=self.clean_restore_enabled,
+                    )
+
+                stats = res.get("stats", {})
+                self.emit_log("SUCCESS", f"[SUCCESS] Pre-launch restore complete (copied={stats.get('copied')}, total={stats.get('total')}).\n")
+                self._auto_backup_state[abs_target] = {
+                    "latest_mtime": time.time(),
+                    "hash": compute_directory_tree_hash(abs_target),
+                }
+                self._sig_launch_game_now.emit(profile_name, entry)
+            except Exception as e:
+                self.emit_log("ERROR", f"[ERROR] Pre-launch restore failed: {e}\n")
+            finally:
+                self._restore_in_progress.discard(abs_target)
+
+        threading.Thread(target=_restore_and_launch, daemon=True).start()
+
+    def _execute_game_launch(self, profile_name: str, entry: dict):
+        try:
+            launch_game_entry(entry)
+            self._append_log("SUCCESS", f"[PLAY] Launched '{profile_name}' ({entry.get('label') or entry.get('target')}).\n")
+        except Exception as e:
+            self._append_log("ERROR", f"[ERROR] Failed to launch '{profile_name}': {e}\n")
 
     def _set_custom_icon_for_profile(self, profile_name: str):
         dlg = CoverPickerDialog(profile_name, self)
@@ -2646,6 +2872,16 @@ class SaveFinderWindow(QMainWindow):
         self.path_entry.setText(os.path.normpath(game_root))
         self._show_results_for_paths(paths)
 
+        # Auto-bind the detected executable to this game's profile name
+        norm_root = os.path.normcase(os.path.abspath(game_root))
+        detected_exe = self._game_tracker.last_exe_by_root.get(norm_root) or find_best_game_exe(game_root)
+        target_profile = self._match_existing_profile_name(game_name)
+        if detected_exe and get_launcher(target_profile) is None:
+            try:
+                set_exe_launcher(target_profile, detected_exe)
+            except Exception:
+                pass
+
         if self.game_detect_mode == "auto":
             profile_name = self._match_existing_profile_name(game_name)
             self.selected_profile_name = profile_name
@@ -2692,15 +2928,16 @@ class SaveFinderWindow(QMainWindow):
 _SINGLE_INSTANCE_SERVER_NAME = "SaveFinder_SingleInstance_IPC"
 
 
-def _notify_existing_instance() -> bool:
-    """If another SaveFinder instance is already running, tell it to show itself."""
+def _notify_existing_instance(wake: bool = True) -> bool:
+    """If another SaveFinder instance is already running, optionally tell it to show itself."""
     sock = QLocalSocket()
     sock.connectToServer(_SINGLE_INSTANCE_SERVER_NAME)
     if sock.waitForConnected(250):
         try:
-            sock.write(b"SHOW\n")
-            sock.flush()
-            sock.waitForBytesWritten(250)
+            if wake:
+                sock.write(b"SHOW\n")
+                sock.flush()
+                sock.waitForBytesWritten(250)
         finally:
             sock.disconnectFromServer()
         return True
@@ -2710,13 +2947,15 @@ def _notify_existing_instance() -> bool:
 def main():
     import traceback
 
+    start_minimized = "--minimized" in sys.argv
+
     try:
         app = QApplication(sys.argv)
         app.setApplicationName("SaveFinder")
 
         # Single-instance check: if SaveFinder is already running (e.g. in the
-        # system tray), wake that window and exit this duplicate process.
-        if _notify_existing_instance():
+        # system tray), wake that window (unless booting --minimized) and exit.
+        if _notify_existing_instance(wake=not start_minimized):
             sys.exit(0)
 
         app.setStyleSheet(DARK_QSS)
@@ -2729,22 +2968,29 @@ def main():
         ipc_server = QLocalServer(window)
 
         def _on_ipc_connection():
+            show_requested = False
             while ipc_server.hasPendingConnections():
                 conn = ipc_server.nextPendingConnection()
                 if conn is not None:
                     conn.waitForReadyRead(100)
-                    conn.readAll()
+                    data = bytes(conn.readAll())
+                    if b"SHOW" in data:
+                        show_requested = True
                     conn.disconnectFromServer()
                     conn.deleteLater()
-            window._restore_from_tray()
+            if show_requested:
+                window._restore_from_tray()
 
         ipc_server.newConnection.connect(_on_ipc_connection)
         ipc_server.listen(_SINGLE_INSTANCE_SERVER_NAME)
         app.aboutToQuit.connect(ipc_server.close)
 
-        window.show()
-        window.raise_()
-        window.activateWindow()
+        if start_minimized:
+            window._minimize_to_tray()
+        else:
+            window.show()
+            window.raise_()
+            window.activateWindow()
         rc = app.exec()
         ipc_server.close()
         # Force-exit after Qt's event loop has cleanly shut down so blocked
@@ -2753,7 +2999,8 @@ def main():
         os._exit(rc)
     except Exception:
         tb = traceback.format_exc()
-        print(tb, file=sys.stderr, flush=True)
+        if sys.stderr is not None:
+            print(tb, file=sys.stderr, flush=True)
         try:
             with open(os.path.join(get_app_dir(), "save_finder.log"), "a", encoding="utf-8") as fh:
                 fh.write(f"\n--- Crash {datetime.now().isoformat()} ---\n{tb}\n")

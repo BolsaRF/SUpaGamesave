@@ -65,6 +65,17 @@ def save_setting(settings_path: str, key: str, value: str | None):
         pass
 
 
+def _resolve_windowless_python(python_exe: str) -> str:
+    """Prefer pythonw.exe over python.exe on Windows so startup launches have no console window."""
+    if not python_exe:
+        return python_exe
+    if os.path.basename(python_exe).lower() == "python.exe":
+        candidate = os.path.join(os.path.dirname(python_exe), "pythonw.exe")
+        if os.path.isfile(candidate):
+            return candidate
+    return python_exe
+
+
 def set_start_at_login(enabled: bool) -> bool:
     """Enable/disable start-at-login for current user (Windows HKCU Run).
 
@@ -81,12 +92,13 @@ def set_start_at_login(enabled: bool) -> bool:
 
         if enabled:
             if getattr(sys, "frozen", False):
-                cmd = f'"{sys.executable}"'
+                cmd = f'"{sys.executable}" --minimized'
             else:
-                # Run Python with the script path (top-level save_finder.py)
+                # Run windowless Python (pythonw.exe) with the script path (top-level save_finder.py)
+                py_exe = _resolve_windowless_python(sys.executable)
                 repo_root = os.path.abspath(os.path.join(_get_script_dir(), ".."))
                 script_path = os.path.join(repo_root, "save_finder.py")
-                cmd = f'"{sys.executable}" "{script_path}"'
+                cmd = f'"{py_exe}" "{script_path}" --minimized'
 
             with reg.OpenKey(reg.HKEY_CURRENT_USER, key, 0, reg.KEY_SET_VALUE) as rk:
                 reg.SetValueEx(rk, app_name, 0, reg.REG_SZ, cmd)

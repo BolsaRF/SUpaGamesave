@@ -350,8 +350,10 @@ class GameSessionTracker:
         self._steam_roots = get_steam_library_folders()
         self._active_pid: int | None = None
         self._active_game_root: str | None = None
+        self._active_exe_path: str | None = None
         self._active_started_at: float = 0.0
         self._seen_roots: set[str] = load_seen_games()
+        self.last_exe_by_root: dict[str, str] = {}
 
     def is_seen(self, game_root: str) -> bool:
         return os.path.normcase(os.path.abspath(game_root)) in self._seen_roots
@@ -369,6 +371,7 @@ class GameSessionTracker:
                 exited_root = self._active_game_root
                 self._active_pid = None
                 self._active_game_root = None
+                self._active_exe_path = None
                 self.mark_seen(exited_root)
                 self._on_game_exited(exited_root)
             return
@@ -393,4 +396,6 @@ class GameSessionTracker:
 
         self._active_pid = pid
         self._active_game_root = game_root
+        self._active_exe_path = exe_path
         self._active_started_at = time.time()
+        self.last_exe_by_root[os.path.normcase(os.path.abspath(game_root))] = exe_path

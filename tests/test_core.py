@@ -7,8 +7,16 @@ import unittest
 import zipfile
 from pathlib import Path
 
+from save_finder.app_config import _resolve_windowless_python
 from save_finder.game_detector import detect_game_root_from_exe
 from save_finder.game_icons import clean_profile_name_for_search
+import save_finder.game_launchers as game_launchers
+from save_finder.game_launchers import (
+    clear_launcher,
+    find_best_game_exe,
+    get_launcher,
+    set_exe_launcher,
+)
 from save_finder.qt_ui.main_window import _format_backup_label as format_backup_label
 from save_finder.updater import is_newer_version, parse_release_payload, parse_version
 from save_finder.hashing import (
@@ -376,6 +384,45 @@ class TestSaveFinderCore(unittest.TestCase):
         self.assertEqual(parsed["version"], "1.1.0")
         self.assertEqual(parsed["download_url"], "https://example.com/SaveFinder.zip")
         self.assertIsNone(parse_release_payload(payload, current_version="1.1.0"))
+
+    def test_resolve_windowless_python(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            py = tmp_path / "python.exe"
+            py.write_bytes(b"")
+            # Falls back to python.exe when pythonw.exe does not exist
+            self.assertEqual(_resolve_windowless_python(str(py)), str(py))
+
+            pyw = tmp_path / "pythonw.exe"
+            pyw.write_bytes(b"")
+            self.assertEqual(_resolve_windowless_python(str(py)), str(pyw))
+
+    def test_game_launchers_find_best_exe_and_storage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            game_dir = tmp_path / "MyGame"
+            game_dir.mkdir()
+            (game_dir / "unins000.exe").write_bytes(b"MZ" * 100)
+            (game_dir / "UnityCrashHandler64.exe").write_bytes(b"MZ" * 100)
+            (game_dir / "MyGame.exe").write_bytes(b"MZ" * 10)
+            shipping = game_dir / "Binaries" / "Win64" / "MyGame-Win64-Shipping.exe"
+            shipping.parent.mkdir(parents=True)
+            shipping.write_bytes(b"MZ" * 20)
+
+            best = find_best_game_exe(str(game_dir))
+            self.assertEqual(os.path.normcase(best or ""), os.path.normcase(str(shipping)))
+
+            orig_path_fn = game_launchers._launchers_path
+            fake_json = tmp_path / "game_launchers.json"
+            game_launchers._launchers_path = lambda: str(fake_json)
+            try:
+                entry = set_exe_launcher("MyGame", str(shipping))
+                self.assertEqual(entry["type"], "exe")
+                self.assertEqual(os.path.normcase(get_launcher("mygame")["target"]), os.path.normcase(str(shipping)))
+                clear_launcher("MyGame")
+                self.assertIsNone(get_launcher("MyGame"))
+            finally:
+                game_launchers._launchers_path = orig_path_fn
 
 
 if __name__ == "__main__":

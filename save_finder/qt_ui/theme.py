@@ -115,6 +115,11 @@ _SVGS: dict[str, str] = {
       <path d="M12.5 14h9a3 3 0 0 0 .5-5.95A4.2 4.2 0 0 0 14 7.3 3.2 3.2 0 0 0 12.5 14z" fill="#5e9eff"/>
     </svg>
     """,
+    "play": """
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#4ade80" stroke="#4ade80" stroke-width="1.5" stroke-linejoin="round">
+      <polygon points="6 4 20 12 6 20 6 4"/>
+    </svg>
+    """,
 }
 
 
