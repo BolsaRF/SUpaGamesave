@@ -28,6 +28,60 @@ def _index_path() -> str:
     return os.path.join(_cache_dir(), _INDEX_FILE_NAME)
 
 
+_BRACKETED_TAG_RE = re.compile(
+    r"(?i)\s*[\(\[]"
+    r"(?:v\d|ver(?:sion)?|build|update|patch|hotfix|early[._\s-]*access|"
+    r"repack|p2p|cracked|portable|gog|steam|epic|demo|beta|alpha|playtest|"
+    r"fitgirl|dodi|elamigos|rune|tenoke|codex|flt)"
+    r"[^\)\]]*[\)\]]"
+)
+
+_TRAILING_VERSION_TAG_RE = re.compile(
+    r"(?i)(?:[._\s-]+)"
+    r"(?:v\d+(?:\.\d+)*|ver(?:sion)?[._\s-]*\d+(?:\.\d+)*|"
+    r"build(?:\b|[._\s-]*\d+)|update(?:\b|[._\s-]*\d+)|"
+    r"patch(?:\b|[._\s-]*\d+)|hotfix(?:\b|[._\s-]*\d+)|"
+    r"early[._\s-]*access|repack|p2p|cracked|portable|"
+    r"gog|steam|epic|demo|beta|alpha|playtest|data|"
+    r"fitgirl|dodi|elamigos|rune|tenoke|codex|flt|"
+    r"goty|deluxe|ultimate|complete|edition)"
+    r"(?:[._\s-].*)?$"
+)
+
+
+def strip_game_version_tags(name: str) -> str:
+    """Strip version numbers and release/repack tags from a game or profile name.
+
+    Examples:
+        'Grounded.2.v0.4.2.1.Early.Access' -> 'Grounded.2'
+        'Aether.and.Iron.Build.18293'      -> 'Aether.and.Iron'
+        'ANOMALITH (v1.0.4) [RUNE]'        -> 'ANOMALITH'
+    """
+    s = (name or "").strip()
+    if not s:
+        return ""
+    stripped = _BRACKETED_TAG_RE.sub("", s).strip(" ._-")
+    if stripped:
+        s = stripped
+    stripped = _TRAILING_VERSION_TAG_RE.sub("", s).strip(" ._-")
+    return stripped or s
+
+
+def normalize_game_match_key(name: str) -> str:
+    """Version-agnostic alphanumeric key for matching updated game folders to existing profiles.
+
+    Examples:
+        'Grounded.2.v0.4.2.1.Early.Access' -> 'grounded2'
+        'Grounded.2.v0.5.0.0.Early.Access' -> 'grounded2'
+        'Grounded 2 (v0.6.0)'              -> 'grounded2'
+    """
+    base = strip_game_version_tags(name)
+    key = re.sub(r"[^a-z0-9]+", "", base.lower())
+    if key:
+        return key
+    return re.sub(r"[^a-z0-9]+", "", (name or "").lower())
+
+
 def clean_profile_name_for_search(name: str) -> str:
     """Turn a profile/folder name into a clean Steam search query.
 
@@ -37,15 +91,9 @@ def clean_profile_name_for_search(name: str) -> str:
         'Aether.and.Iron'                  -> 'Aether and Iron'
         'Kaiju.Princess.2'                 -> 'Kaiju Princess 2'
     """
-    s = (name or "").strip()
+    s = strip_game_version_tags(name)
     if not s:
         return ""
-    # Strip version / release tags
-    s = re.sub(
-        r"(?i)[._\s-]+(v\d+(?:\.\d+)*|build|update|patch|early[._\s-]*access|repack|p2p|goty|deluxe|edition).*$",
-        "",
-        s,
-    )
     # Replace dots/underscores with spaces
     s = re.sub(r"[._]+", " ", s)
     # Split CamelCase & word-number boundaries (e.g. TheOuterWorlds2 -> The Outer Worlds 2)

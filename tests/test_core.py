@@ -9,7 +9,11 @@ from pathlib import Path
 
 from save_finder.app_config import _resolve_windowless_python
 from save_finder.game_detector import detect_game_root_from_exe
-from save_finder.game_icons import clean_profile_name_for_search
+from save_finder.game_icons import (
+    clean_profile_name_for_search,
+    normalize_game_match_key,
+    strip_game_version_tags,
+)
 import save_finder.game_launchers as game_launchers
 from save_finder.game_launchers import (
     clear_launcher,
@@ -17,7 +21,11 @@ from save_finder.game_launchers import (
     get_launcher,
     set_exe_launcher,
 )
-from save_finder.qt_ui.main_window import _format_backup_label as format_backup_label
+from save_finder.qt_ui.main_window import (
+    _format_backup_label as format_backup_label,
+    _match_profile_by_save_paths,
+    _match_profile_name_smart,
+)
 from save_finder.updater import is_newer_version, parse_release_payload, parse_version
 from save_finder.hashing import (
     compute_directory_tree_hash,
@@ -423,6 +431,54 @@ class TestSaveFinderCore(unittest.TestCase):
                 self.assertIsNone(get_launcher("MyGame"))
             finally:
                 game_launchers._launchers_path = orig_path_fn
+
+    def test_smart_updated_game_matching(self):
+        # Version-agnostic key strips versions & release tags from both sides
+        self.assertEqual(
+            normalize_game_match_key("Grounded.2.v0.4.2.1.Early.Access"),
+            normalize_game_match_key("Grounded.2.v0.5.0.0.Early.Access"),
+        )
+        self.assertEqual(
+            normalize_game_match_key("Grounded 2 (v0.6.0) [P2P]"),
+            "grounded2",
+        )
+        self.assertEqual(strip_game_version_tags("Aether.and.Iron.Build.18293"), "Aether.and.Iron")
+        # Distinct editions/sequels must not collide
+        self.assertNotEqual(
+            normalize_game_match_key("Dark Souls"),
+            normalize_game_match_key("Dark Souls Remastered"),
+        )
+        self.assertNotEqual(
+            normalize_game_match_key("Hollow Knight"),
+            normalize_game_match_key("Hollow Knight Silksong"),
+        )
+
+        # Smart profile matching reuses existing versioned profile name
+        existing = ["Grounded.2.v0.4.2.1.Early.Access", "Aether.and.Iron", "ANOMALITH"]
+        self.assertEqual(
+            _match_profile_name_smart("Grounded.2.v0.5.0.0.Early.Access", existing),
+            "Grounded.2.v0.4.2.1.Early.Access",
+        )
+        self.assertEqual(
+            _match_profile_name_smart("Aether and Iron Build 9999", existing),
+            "Aether.and.Iron",
+        )
+        self.assertEqual(
+            _match_profile_name_smart("Brand New Game", existing),
+            "Brand New Game",
+        )
+
+        # Save-path matching reuses existing profile regardless of folder name
+        with tempfile.TemporaryDirectory() as tmp:
+            save_dir = os.path.join(tmp, "Saved Games", "Grounded2")
+            targets = {save_dir: "Grounded.2.v0.4.2.1.Early.Access"}
+            self.assertEqual(
+                _match_profile_by_save_paths([save_dir.upper() if os.name == "nt" else save_dir], targets),
+                "Grounded.2.v0.4.2.1.Early.Access",
+            )
+            self.assertIsNone(
+                _match_profile_by_save_paths([os.path.join(tmp, "OtherGame")], targets),
+            )
 
 
 if __name__ == "__main__":

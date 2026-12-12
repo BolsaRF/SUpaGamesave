@@ -14,6 +14,7 @@ import re
 import time
 
 from .app_config import get_app_dir
+from .game_icons import normalize_game_match_key
 
 _SEEN_GAMES_FILE = "seen_games.json"
 
@@ -345,8 +346,9 @@ def mark_game_seen(game_root: str):
 class GameSessionTracker:
     """Polls foreground window lightly and fires a callback when an untracked game exits."""
 
-    def __init__(self, on_game_exited):
+    def __init__(self, on_game_exited, on_known_game_launched=None):
         self._on_game_exited = on_game_exited
+        self._on_known_game_launched = on_known_game_launched
         self._steam_roots = get_steam_library_folders()
         self._active_pid: int | None = None
         self._active_game_root: str | None = None
@@ -363,7 +365,7 @@ class GameSessionTracker:
         self._seen_roots.add(norm)
         mark_game_seen(game_root)
 
-    def poll(self, known_profile_norm_names: set[str]):
+    def poll(self, known_profiles: set[str] | dict[str, str]):
         """Check active game exit or detect a newly launched untracked game."""
         # 1. If we're currently tracking an active game session, wait for it to exit
         if self._active_pid is not None and self._active_game_root is not None:
@@ -388,10 +390,26 @@ class GameSessionTracker:
         if self.is_seen(game_root):
             return
 
-        # Skip if a profile with this name already exists
-        folder_norm = re.sub(r"[^a-z0-9]+", "", os.path.basename(game_root).lower())
-        if folder_norm and folder_norm in known_profile_norm_names:
+        # Skip if a profile with this name (exact or version-agnostic) already exists
+        base_name = os.path.basename(game_root)
+        exact_norm = re.sub(r"[^a-z0-9]+", "", base_name.lower())
+        match_key = normalize_game_match_key(base_name)
+
+        matched_profile: str | None = None
+        if isinstance(known_profiles, dict):
+            matched_profile = known_profiles.get(exact_norm) or known_profiles.get(match_key)
+        else:
+            if (exact_norm and exact_norm in known_profiles) or (match_key and match_key in known_profiles):
+                matched_profile = base_name
+
+        if matched_profile:
             self.mark_seen(game_root)
+            self.last_exe_by_root[os.path.normcase(os.path.abspath(game_root))] = exe_path
+            if self._on_known_game_launched is not None and isinstance(known_profiles, dict):
+                try:
+                    self._on_known_game_launched(matched_profile, game_root, exe_path)
+                except Exception:
+                    pass
             return
 
         self._active_pid = pid

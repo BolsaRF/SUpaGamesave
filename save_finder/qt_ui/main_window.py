@@ -89,7 +89,13 @@ from save_finder.hashing import (
     parse_zip_name_for_fields,
 )
 from save_finder.game_detector import GameSessionTracker
-from save_finder.game_icons import fetch_profile_icon, get_cached_icon_path, set_custom_profile_icon
+from save_finder.game_icons import (
+    fetch_profile_icon,
+    get_cached_icon_path,
+    normalize_game_match_key,
+    set_custom_profile_icon,
+    strip_game_version_tags,
+)
 from save_finder.game_launchers import (
     find_best_game_exe,
     get_launcher,
@@ -192,6 +198,40 @@ def _classify_log_level(message: str) -> str:
     if "WARN" in upper:
         return "WARN"
     return "INFO"
+
+
+def _match_profile_by_save_paths(save_paths: list[str], auto_backup_targets: dict[str, str]) -> str | None:
+    """Return existing profile name if any candidate save path is already tracked."""
+    if not save_paths or not auto_backup_targets:
+        return None
+    norm_targets = {
+        os.path.normcase(os.path.abspath(k)): v
+        for k, v in auto_backup_targets.items()
+        if k and v
+    }
+    for p in save_paths:
+        if not p:
+            continue
+        np = os.path.normcase(os.path.abspath(p))
+        if np in norm_targets:
+            return norm_targets[np]
+    return None
+
+
+def _match_profile_name_smart(candidate_name: str, known_profile_names: list[str]) -> str:
+    """Match a game/folder name to an existing profile (exact first, then version-agnostic)."""
+    if not candidate_name or not known_profile_names:
+        return candidate_name
+    exact_target = re.sub(r"[^a-z0-9]+", "", candidate_name.lower())
+    for existing in known_profile_names:
+        if re.sub(r"[^a-z0-9]+", "", existing.lower()) == exact_target:
+            return existing
+    version_target = normalize_game_match_key(candidate_name)
+    if version_target:
+        for existing in known_profile_names:
+            if normalize_game_match_key(existing) == version_target:
+                return existing
+    return candidate_name
 
 
 class _SaveDirEventHandler(FileSystemEventHandler):
@@ -487,7 +527,10 @@ class SaveFinderWindow(QMainWindow):
         self._targets_timer.timeout.connect(self._refresh_auto_backup_targets_if_enabled)
         self._targets_timer.start(180000)
 
-        self._game_tracker = GameSessionTracker(on_game_exited=self._on_detected_game_exited)
+        self._game_tracker = GameSessionTracker(
+            on_game_exited=self._on_detected_game_exited,
+            on_known_game_launched=self._on_known_game_launched,
+        )
         self._game_detect_timer = QTimer(self)
         self._game_detect_timer.timeout.connect(self._poll_launched_games)
         self._game_detect_timer.start(5000)
@@ -1400,7 +1443,10 @@ class SaveFinderWindow(QMainWindow):
 
         if self.discovered_paths:
             self._append_log("SUCCESS", "[READY] Scan finished. Save locations verified.\n")
-            candidate = self._default_backup_profile_name(self.discovered_paths[0])
+            candidate = self._default_backup_profile_name(
+                self.discovered_paths[0],
+                candidate_paths=self.discovered_paths,
+            )
             if candidate:
                 if candidate != (self.selected_profile_name or ""):
                     self.selected_profile_name = candidate
@@ -1409,16 +1455,11 @@ class SaveFinderWindow(QMainWindow):
 
                 profile_to_ensure = self.selected_profile_name or candidate
 
-                if get_launcher(profile_to_ensure) is None:
-                    scanned_dir = self.path_entry.text().strip()
-                    if scanned_dir and os.path.isdir(scanned_dir):
-                        best_exe = find_best_game_exe(scanned_dir)
-                        if best_exe:
-                            try:
-                                entry = set_exe_launcher(profile_to_ensure, best_exe)
-                                self._append_log("INFO", f"[INFO] Linked executable for '{profile_to_ensure}': {entry['label']}\n")
-                            except Exception:
-                                pass
+                scanned_dir = self.path_entry.text().strip()
+                if scanned_dir and os.path.isdir(scanned_dir):
+                    best_exe = find_best_game_exe(scanned_dir)
+                    if best_exe:
+                        self._sync_exe_launcher_if_needed(profile_to_ensure, best_exe)
 
                 def _ensure_profile():
                     try:
@@ -1455,11 +1496,7 @@ class SaveFinderWindow(QMainWindow):
         cleaned = re.sub(r"[\\/]+", " ", candidate).strip(" ._- ")
         cleaned = re.sub(r"\s+", " ", cleaned).strip()
         if cleaned:
-            cleaned = re.sub(
-                r"(?i)\s*[-_.]?(v\d+(?:\.\d+)*|build|update|patch|p2p|repack|cracked|steam|epic|gog|demo|data)(?:[-_.]?\w+)?$",
-                "",
-                cleaned,
-            ).strip()
+            cleaned = strip_game_version_tags(cleaned)
             cleaned = re.sub(r"\s+", " ", cleaned).strip(" ._- ")
         if cleaned and cleaned.lower() in self._GENERIC_SAVE_CONTAINER_NAMES:
             return None
@@ -1470,13 +1507,48 @@ class SaveFinderWindow(QMainWindow):
         return re.sub(r"[^a-z0-9]+", "", name.lower())
 
     def _match_existing_profile_name(self, name: str) -> str:
-        target = self._normalize_profile_name_for_match(name)
-        for existing in self._known_profile_names:
-            if self._normalize_profile_name_for_match(existing) == target:
-                return existing
-        return name
+        return _match_profile_name_smart(name, self._known_profile_names)
 
-    def _default_backup_profile_name(self, root_path: str | None = None) -> str:
+    def _sync_exe_launcher_if_needed(self, profile_name: str, exe_path: str):
+        """Link a game's .exe or update it if the user installed a newer version in a new folder."""
+        if not profile_name or not exe_path or not os.path.isfile(exe_path):
+            return
+        try:
+            existing = get_launcher(profile_name)
+            norm_new = os.path.normcase(os.path.abspath(exe_path))
+            if existing is None:
+                entry = set_exe_launcher(profile_name, exe_path)
+                self._append_log("INFO", f"[INFO] Linked executable for '{profile_name}': {entry['label']}\n")
+            elif existing.get("type") == "exe":
+                norm_old = os.path.normcase(os.path.abspath(str(existing.get("target") or "")))
+                if norm_old != norm_new:
+                    entry = set_exe_launcher(profile_name, exe_path)
+                    self._append_log(
+                        "INFO",
+                        f"[INFO] Updated executable for '{profile_name}' to new version: {entry['label']}\n",
+                    )
+        except Exception:
+            pass
+
+    def _default_backup_profile_name(
+        self,
+        root_path: str | None = None,
+        candidate_paths: list[str] | None = None,
+    ) -> str:
+        # 1. Strongest signal: if any detected save folder is already tracked by an
+        #    existing profile, reuse that profile regardless of game folder naming.
+        paths_to_check: list[str] = []
+        if root_path:
+            paths_to_check.append(root_path)
+        if candidate_paths:
+            for p in candidate_paths:
+                if p and p not in paths_to_check:
+                    paths_to_check.append(p)
+        by_save = _match_profile_by_save_paths(paths_to_check, self._auto_backup_targets)
+        if by_save:
+            return by_save
+
+        # 2. Match by derived game/folder name (exact or version-agnostic)
         for candidate in [self.path_entry.text().strip(), root_path]:
             name = self._derive_profile_name_from_path(candidate)
             if name:
@@ -2835,11 +2907,22 @@ class SaveFinderWindow(QMainWindow):
     def _poll_launched_games(self):
         if self.game_detect_mode == "off":
             return
-        known_norm = {self._normalize_profile_name_for_match(n) for n in self._known_profile_names}
+        known_map: dict[str, str] = {}
+        for n in self._known_profile_names:
+            exact = self._normalize_profile_name_for_match(n)
+            if exact:
+                known_map.setdefault(exact, n)
+            vkey = normalize_game_match_key(n)
+            if vkey:
+                known_map.setdefault(vkey, n)
         try:
-            self._game_tracker.poll(known_norm)
+            self._game_tracker.poll(known_map)
         except Exception:
             pass
+
+    def _on_known_game_launched(self, profile_name: str, game_root: str, exe_path: str):
+        """Called when a launched game (possibly an updated folder) matches an existing profile."""
+        self._sync_exe_launcher_if_needed(profile_name, exe_path)
 
     def _on_detected_game_exited(self, game_root: str):
         """Called on the main thread when an untracked game exits."""
@@ -2872,18 +2955,27 @@ class SaveFinderWindow(QMainWindow):
         self.path_entry.setText(os.path.normpath(game_root))
         self._show_results_for_paths(paths)
 
-        # Auto-bind the detected executable to this game's profile name
+        # Match by existing tracked save path first, then by version-agnostic profile name
+        matched_by_save = _match_profile_by_save_paths(paths, self._auto_backup_targets)
+        target_profile = matched_by_save or self._match_existing_profile_name(game_name)
+        is_existing_profile = bool(matched_by_save) or (target_profile in self._known_profile_names)
+
+        # Auto-bind (or update for a newer game version) the detected executable
         norm_root = os.path.normcase(os.path.abspath(game_root))
         detected_exe = self._game_tracker.last_exe_by_root.get(norm_root) or find_best_game_exe(game_root)
-        target_profile = self._match_existing_profile_name(game_name)
-        if detected_exe and get_launcher(target_profile) is None:
-            try:
-                set_exe_launcher(target_profile, detected_exe)
-            except Exception:
-                pass
+        if detected_exe:
+            self._sync_exe_launcher_if_needed(target_profile, detected_exe)
+
+        if is_existing_profile:
+            self.selected_profile_name = target_profile
+            save_setting(self._settings_path, APP_SETTINGS_SELECTED_PROFILE, target_profile)
+            self._append_log(
+                "INFO",
+                f"[GAME-DETECT] Matched '{os.path.basename(game_root)}' to existing profile '{target_profile}'.\n",
+            )
 
         if self.game_detect_mode == "auto":
-            profile_name = self._match_existing_profile_name(game_name)
+            profile_name = target_profile
             self.selected_profile_name = profile_name
             save_setting(self._settings_path, APP_SETTINGS_SELECTED_PROFILE, profile_name)
             save_path = paths[0]
@@ -2902,21 +2994,27 @@ class SaveFinderWindow(QMainWindow):
                     if self._auto_backup_enabled:
                         self._spawn_auto_backup_targets_scan()
                     self._sig_tray_notify.emit(
-                        "SaveFinder — New Game Auto-Backed Up",
+                        "SaveFinder — Auto-Backed Up",
                         f"Backed up saves for {profile_name}!",
                     )
 
             threading.Thread(target=_auto_worker, daemon=True).start()
+        elif matched_by_save and self._auto_backup_enabled:
+            # Already watched by Auto-Backup under an existing profile — no duplicate prompt needed
+            self._append_log(
+                "SUCCESS",
+                f"[GAME-DETECT] Save folder already tracked under '{target_profile}' (Auto-Backup active).\n",
+            )
         else:
             # Notify mode: show results in app + clickable Windows tray notification
             self._append_log(
                 "SUCCESS",
-                f"[GAME-DETECT] Found {len(paths)} save location(s) for '{game_name}'. Click Backup to track it.\n",
+                f"[GAME-DETECT] Found {len(paths)} save location(s) for '{target_profile}'. Click Backup to track it.\n",
             )
             try:
                 if self._tray.isVisible():
                     self._tray.showMessage(
-                        f"New Game Detected: {game_name}",
+                        f"New Game Detected: {target_profile}",
                         f"Found {len(paths)} save location(s). Click here to review & back up in SaveFinder.",
                         QSystemTrayIcon.Information,
                         5000,
