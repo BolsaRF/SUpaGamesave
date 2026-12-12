@@ -387,10 +387,9 @@ class GameSessionTracker:
         if not game_root:
             return
 
-        if self.is_seen(game_root):
-            return
-
-        # Skip if a profile with this name (exact or version-agnostic) already exists
+        # Check if a profile with this name (exact or version-agnostic) already exists.
+        # Done before is_seen() so previously-seen games still auto-link their .exe once.
+        norm_root = os.path.normcase(os.path.abspath(game_root))
         base_name = os.path.basename(game_root)
         exact_norm = re.sub(r"[^a-z0-9]+", "", base_name.lower())
         match_key = normalize_game_match_key(base_name)
@@ -403,17 +402,24 @@ class GameSessionTracker:
                 matched_profile = base_name
 
         if matched_profile:
-            self.mark_seen(game_root)
-            self.last_exe_by_root[os.path.normcase(os.path.abspath(game_root))] = exe_path
-            if self._on_known_game_launched is not None and isinstance(known_profiles, dict):
-                try:
-                    self._on_known_game_launched(matched_profile, game_root, exe_path)
-                except Exception:
-                    pass
+            if not self.is_seen(game_root):
+                self.mark_seen(game_root)
+            prev_exe = self.last_exe_by_root.get(norm_root)
+            norm_exe = os.path.normcase(os.path.abspath(exe_path))
+            if prev_exe is None or os.path.normcase(os.path.abspath(prev_exe)) != norm_exe:
+                self.last_exe_by_root[norm_root] = exe_path
+                if self._on_known_game_launched is not None and isinstance(known_profiles, dict):
+                    try:
+                        self._on_known_game_launched(matched_profile, game_root, exe_path)
+                    except Exception:
+                        pass
+            return
+
+        if self.is_seen(game_root):
             return
 
         self._active_pid = pid
         self._active_game_root = game_root
         self._active_exe_path = exe_path
         self._active_started_at = time.time()
-        self.last_exe_by_root[os.path.normcase(os.path.abspath(game_root))] = exe_path
+        self.last_exe_by_root[norm_root] = exe_path
