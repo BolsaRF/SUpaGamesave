@@ -5,6 +5,49 @@ import re
 ZIP_SHA256_PREFIX_LEN = 12
 DRIVE_ZIP_NAME_DELIM = "__sha256_"
 
+_TRANSIENT_FILE_NAMES = {
+    "player.log",
+    "player-prev.log",
+    "output_log.txt",
+    "lockfile",
+    "lock",
+    "thumbs.db",
+    "desktop.ini",
+    ".ds_store",
+}
+
+_TRANSIENT_FILE_EXTS = (
+    ".lock",
+    ".lck",
+    ".pid",
+    ".tmp",
+    ".temp",
+    ".dmp",
+    ".mdmp",
+)
+
+_TRANSIENT_DIR_NAMES = {
+    "crashes",
+    "crashpad",
+    "sentry",
+}
+
+
+def is_transient_save_dir(dirname: str) -> bool:
+    """Return True for engine crash/telemetry subdirectories that hold locked runtime files."""
+    return (dirname or "").strip().lower() in _TRANSIENT_DIR_NAMES
+
+
+def is_transient_save_junk(filename: str) -> bool:
+    """Return True for transient lock/log/temp files (e.g. sentry-unity.lock, Player.log)
+    that games hold open while running and aren't save data."""
+    low = (filename or "").strip().lower()
+    if not low:
+        return False
+    if low in _TRANSIENT_FILE_NAMES or low.startswith("~$"):
+        return True
+    return any(low.endswith(ext) for ext in _TRANSIENT_FILE_EXTS)
+
 
 def compute_file_hash(path: str, chunk_size: int = 1024 * 1024) -> str:
     h = hashlib.sha256()
@@ -18,14 +61,14 @@ def compute_file_hash(path: str, chunk_size: int = 1024 * 1024) -> str:
 
 
 def compute_directory_tree_hash(root_path: str, chunk_size: int = 1024 * 1024) -> str:
-    """Hash the file tree contents deterministically, ignoring timestamps."""
+    """Hash the file tree contents deterministically, ignoring timestamps and transient lock/log files."""
     if not os.path.isdir(root_path):
         raise FileNotFoundError(f"Directory not found: {root_path}")
 
     h = hashlib.sha256()
     for current_root, dirs, files in os.walk(root_path):
-        dirs.sort()
-        files.sort()
+        dirs[:] = sorted(d for d in dirs if not is_transient_save_dir(d))
+        files = sorted(fn for fn in files if not is_transient_save_junk(fn))
 
         rel_root = os.path.relpath(current_root, root_path)
         rel_root = "." if rel_root == "." else rel_root.replace("\\", "/")

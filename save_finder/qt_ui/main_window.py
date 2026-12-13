@@ -87,6 +87,8 @@ from save_finder.hashing import (
     ZIP_SHA256_PREFIX_LEN,
     compute_directory_tree_hash,
     compute_save_location_id,
+    is_transient_save_dir,
+    is_transient_save_junk,
     parse_zip_name_for_fields,
 )
 from save_finder.game_detector import GameSessionTracker
@@ -245,6 +247,15 @@ class _SaveDirEventHandler(FileSystemEventHandler):
         try:
             if getattr(event, "is_directory", False) and event.event_type == "modified":
                 return
+            src = str(getattr(event, "src_path", "") or "")
+            if src:
+                base = os.path.basename(src)
+                if is_transient_save_junk(base):
+                    return
+                rel = os.path.relpath(src, self._root_path)
+                parts = [p for p in rel.replace("\\", "/").split("/") if p and p != "."]
+                if any(is_transient_save_dir(p) for p in parts):
+                    return
             self._app._mark_path_dirty(self._root_path)
         except Exception:
             pass

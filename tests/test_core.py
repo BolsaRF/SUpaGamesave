@@ -480,6 +480,33 @@ class TestSaveFinderCore(unittest.TestCase):
                 _match_profile_by_save_paths([os.path.join(tmp, "OtherGame")], targets),
             )
 
+    def test_transient_lock_and_log_files_ignored_by_hash_and_zip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            save_dir = Path(tmp) / "Cinderia"
+            save_dir.mkdir()
+            (save_dir / "slot1.sav").write_text("real save data", encoding="utf-8")
+            base_hash = compute_directory_tree_hash(str(save_dir))
+
+            # Add Unity/Sentry runtime lock/log/crash files that are locked while playing
+            (save_dir / "sentry-unity.lock").write_bytes(b"locked")
+            (save_dir / "Player.log").write_text("unity log line", encoding="utf-8")
+            (save_dir / "autosave.tmp").write_bytes(b"temp")
+            crashes = save_dir / "Crashes"
+            crashes.mkdir()
+            (crashes / "crash.dmp").write_bytes(b"dump")
+
+            self.assertEqual(compute_directory_tree_hash(str(save_dir)), base_hash)
+
+            zip_path = Path(tmp) / "backup.zip"
+            create_zip_with_manifest(str(zip_path), {"game_root": "Cinderia"}, str(save_dir))
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                names = set(zf.namelist())
+            self.assertIn("contents/slot1.sav", names)
+            self.assertNotIn("contents/sentry-unity.lock", names)
+            self.assertNotIn("contents/Player.log", names)
+            self.assertNotIn("contents/autosave.tmp", names)
+            self.assertNotIn("contents/Crashes/crash.dmp", names)
+
 
 if __name__ == "__main__":
     unittest.main()

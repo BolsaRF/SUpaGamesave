@@ -4,6 +4,8 @@ import shutil
 import tempfile
 import zipfile
 
+from .hashing import is_transient_save_dir, is_transient_save_junk
+
 GOOGLE_DRIVE_MANIFEST_NAME = "manifest.json"
 
 
@@ -60,8 +62,11 @@ def create_zip_with_manifest(zip_path: str, manifest: dict, folder_to_backup: st
         )
 
         for root, dirs, files in os.walk(folder_to_backup):
+            dirs[:] = [d for d in dirs if not is_transient_save_dir(d)]
             rel_root = os.path.relpath(root, folder_to_backup)
             for fn in files:
+                if is_transient_save_junk(fn):
+                    continue
                 abs_fp = os.path.join(root, fn)
                 rel_fp = os.path.join(rel_root, fn) if rel_root != "." else fn
                 arcname = os.path.join("contents", rel_fp).replace("\\", "/")
