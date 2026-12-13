@@ -2438,12 +2438,25 @@ class SaveFinderWindow(QMainWindow):
     # BACKUP & RESTORE
     # =========================================================================
 
+    def _suggest_backup_profile_name(self, root_path: str) -> str:
+        """Pick the right default profile name when clicking Backup on a detected save folder."""
+        # 1. If this exact save folder is already tracked under an existing profile, reuse it.
+        by_save = _match_profile_by_save_paths([root_path], self._auto_backup_targets)
+        if by_save:
+            return by_save
+        # 2. If a game folder is loaded (from Scan or Game Auto-Detect), derive from that game
+        #    rather than whatever unrelated profile happens to be selected in the Profiles list.
+        if self.path_entry.text().strip():
+            return self._default_backup_profile_name(root_path)
+        # 3. Otherwise (e.g. manual '+ Add Save Folder' with no game scanned), use selected profile.
+        return self.selected_profile_name or self._default_backup_profile_name(root_path)
+
     def start_backup(self, root_path: str):
         if not root_path or not os.path.isdir(root_path):
             self._append_log("ERROR", "[ERROR] Backup target is not a valid directory.\n")
             return
         save_root = self._detected_save_root_name(root_path)
-        default_profile = self.selected_profile_name or self._default_backup_profile_name(root_path)
+        default_profile = self._suggest_backup_profile_name(root_path)
         profile_name, ok = QInputDialog.getText(
             self, "Backup Profile", f"Profile name for '{save_root}':", text=default_profile
         )
@@ -2460,6 +2473,8 @@ class SaveFinderWindow(QMainWindow):
             if ok_run:
                 self._cached_profile_info = None
                 self._sig_trigger_profiles_refresh.emit(True, True)
+                if self._auto_backup_enabled:
+                    self._spawn_auto_backup_targets_scan()
 
         threading.Thread(target=_worker, daemon=True).start()
 
