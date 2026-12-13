@@ -507,6 +507,8 @@ class SaveFinderWindow(QMainWindow):
         self._auto_backup_in_progress: set[str] = set()
         self._restore_in_progress: set[str] = set()
         self._auto_backup_targets: dict[str, str] = {}
+        self._missing_cloud_save_targets: dict[str, list[str]] = {}
+        self._fresh_pc_protected_paths: set[str] = set()
         self._watch_observer = None
         self._watched_paths: dict[str, object] = {}
         self._dirty_paths: dict[str, float] = {}
@@ -2036,6 +2038,13 @@ class SaveFinderWindow(QMainWindow):
         except Exception:
             return 0.0
 
+    def _clear_fresh_pc_guard(self, profile_name: str | None = None, path: str | None = None):
+        if path:
+            self._fresh_pc_protected_paths.discard(os.path.normcase(os.path.abspath(path)))
+        if profile_name:
+            for p in self._missing_cloud_save_targets.pop(profile_name, []):
+                self._fresh_pc_protected_paths.discard(os.path.normcase(os.path.abspath(p)))
+
     def play_profile(self, profile_name: str):
         entry = get_launcher(profile_name)
         if entry is None:
@@ -2043,21 +2052,19 @@ class SaveFinderWindow(QMainWindow):
             if entry is None:
                 return
 
-        paths = self._find_save_paths_for_profile(profile_name)
-        if not paths or (self.storage_backend == "drive" and self._drive_offline):
+        if self.storage_backend == "drive" and self._drive_offline:
             self._execute_game_launch(profile_name, entry)
             return
 
-        local_dir = paths[0]
-        save_root = self._detected_save_root_name(local_dir)
-        self._append_log("INFO", f"[PLAY] Checking for newer cloud save before launching '{profile_name}'...\n")
+        paths = self._find_save_paths_for_profile(profile_name)
+        local_dir = paths[0] if paths else None
+        save_root = self._detected_save_root_name(local_dir) if local_dir else None
+        self._append_log("INFO", f"[PLAY] Checking cloud save status before launching '{profile_name}'...\n")
 
         def _check_worker():
             sync_info = None
             try:
-                local_hash12 = compute_directory_tree_hash(local_dir)[:ZIP_SHA256_PREFIX_LEN]
-                local_mtime = self._get_directory_latest_mtime(local_dir)
-
+                service = None
                 if self.storage_backend == "drive":
                     if not _drive_enabled():
                         self._sig_prelaunch_check_done.emit(profile_name, entry, None)
@@ -2074,15 +2081,31 @@ class SaveFinderWindow(QMainWindow):
 
                 newest = _pick_newest_by_modifiedTime(backups)
                 if newest:
-                    parsed = parse_zip_name_for_fields(str(newest.get("name", "")))
-                    cloud_sha12 = parsed.get("sha12")
-                    cloud_mtime = self._parse_modified_time_epoch(newest.get("modifiedTime"))
-                    if cloud_sha12 and cloud_sha12 != local_hash12 and cloud_mtime > local_mtime + 5.0:
-                        sync_info = {
-                            "backup": newest,
-                            "local_dir": local_dir,
-                            "label": _format_backup_label(newest),
-                        }
+                    target_dir = local_dir
+                    if not target_dir:
+                        target_dir = self._read_backup_manifest_path(service, newest.get("id"), fallback_save_root=None)
+                    if target_dir:
+                        has_local_files = os.path.isdir(target_dir) and bool(os.listdir(target_dir))
+                        if not has_local_files:
+                            sync_info = {
+                                "backup": newest,
+                                "local_dir": target_dir,
+                                "label": _format_backup_label(newest),
+                                "is_missing_local": True,
+                            }
+                        else:
+                            local_hash12 = compute_directory_tree_hash(target_dir)[:ZIP_SHA256_PREFIX_LEN]
+                            local_mtime = self._get_directory_latest_mtime(target_dir)
+                            parsed = parse_zip_name_for_fields(str(newest.get("name", "")))
+                            cloud_sha12 = parsed.get("sha12")
+                            cloud_mtime = self._parse_modified_time_epoch(newest.get("modifiedTime"))
+                            if cloud_sha12 and cloud_sha12 != local_hash12 and cloud_mtime > local_mtime + 5.0:
+                                sync_info = {
+                                    "backup": newest,
+                                    "local_dir": target_dir,
+                                    "label": _format_backup_label(newest),
+                                    "is_missing_local": False,
+                                }
             except (DriveOfflineError, DriveAuthRequiredError):
                 sync_info = None
             except Exception:
@@ -2097,11 +2120,19 @@ class SaveFinderWindow(QMainWindow):
             self._execute_game_launch(profile_name, entry)
             return
 
+        is_missing = bool(sync_info.get("is_missing_local"))
         box = QMessageBox(self)
-        box.setWindowTitle("Newer Cloud Save Available")
         box.setIcon(QMessageBox.Question)
-        box.setText(f"A newer backup was found for '{profile_name}':\n{sync_info['label']}")
-        box.setInformativeText("Restore this backup before launching the game?")
+        if is_missing:
+            box.setWindowTitle("Cloud Save Ready to Restore")
+            box.setText(f"No local save found for '{profile_name}', but a cloud backup exists:\n{sync_info['label']}")
+            box.setInformativeText(
+                f"Restore it to:\n{sync_info['local_dir']}\nbefore launching the game?"
+            )
+        else:
+            box.setWindowTitle("Newer Cloud Save Available")
+            box.setText(f"A newer backup was found for '{profile_name}':\n{sync_info['label']}")
+            box.setInformativeText("Restore this backup before launching the game?")
         btn_restore = box.addButton("Restore && Play", QMessageBox.AcceptRole)
         btn_skip = box.addButton("Play Without Restoring", QMessageBox.ActionRole)
         box.addButton("Cancel", QMessageBox.RejectRole)
@@ -2110,6 +2141,12 @@ class SaveFinderWindow(QMainWindow):
 
         clicked = box.clickedButton()
         if clicked == btn_skip:
+            if is_missing and sync_info.get("local_dir"):
+                self._fresh_pc_protected_paths.add(os.path.normcase(os.path.abspath(sync_info["local_dir"])))
+                self._append_log(
+                    "WARN",
+                    f"[GUARD] Paused Auto-Backup for '{profile_name}' so your existing cloud save won't be overwritten.\n",
+                )
             self._execute_game_launch(profile_name, entry)
             return
         if clicked != btn_restore:
@@ -2117,9 +2154,10 @@ class SaveFinderWindow(QMainWindow):
 
         backup_entry = sync_info["backup"]
         target_dir = sync_info["local_dir"]
+        os.makedirs(target_dir, exist_ok=True)
         abs_target = os.path.abspath(target_dir)
         self._restore_in_progress.add(abs_target)
-        self._append_log("INFO", f"[PLAY] Restoring newer save for '{profile_name}' before launch...\n")
+        self._append_log("INFO", f"[PLAY] Restoring cloud save for '{profile_name}' before launch...\n")
 
         def _restore_and_launch():
             try:
@@ -2148,10 +2186,13 @@ class SaveFinderWindow(QMainWindow):
 
                 stats = res.get("stats", {})
                 self.emit_log("SUCCESS", f"[SUCCESS] Pre-launch restore complete (copied={stats.get('copied')}, total={stats.get('total')}).\n")
+                self._clear_fresh_pc_guard(profile_name=profile_name, path=abs_target)
                 self._auto_backup_state[abs_target] = {
                     "latest_mtime": time.time(),
                     "hash": compute_directory_tree_hash(abs_target),
                 }
+                if self._auto_backup_enabled:
+                    self._spawn_auto_backup_targets_scan()
                 self._sig_launch_game_now.emit(profile_name, entry)
             except Exception as e:
                 self.emit_log("ERROR", f"[ERROR] Pre-launch restore failed: {e}\n")
@@ -2192,17 +2233,24 @@ class SaveFinderWindow(QMainWindow):
     def _restore_profile_latest(self, profile_name: str):
         paths = self._find_save_paths_for_profile(profile_name)
         if not paths:
-            self._append_log("WARN", f"[WARN] No local save folder known for '{profile_name}'.\n")
+            missing = self._missing_cloud_save_targets.get(profile_name) or []
+            if missing:
+                paths = [missing[0]]
+        if not paths:
+            self._append_log("WARN", f"[WARN] No local save folder known for '{profile_name}'. Select a backup below and click Restore.\n")
             return
+        target = paths[0]
         reply = QMessageBox.question(
             self,
             "Restore Latest",
-            f"Restore newest backup for '{profile_name}' into:\n{paths[0]}?",
+            f"Restore newest backup for '{profile_name}' into:\n{target}?",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
         if reply == QMessageBox.Yes:
-            self.start_restore(paths[0])
+            os.makedirs(target, exist_ok=True)
+            self._clear_fresh_pc_guard(profile_name=profile_name, path=target)
+            self.start_restore(target)
 
     def backup_all_profiles(self):
         self._append_log("INFO", "[BACKUP-ALL] Starting backup pass across all managed profiles...\n")
@@ -2467,6 +2515,7 @@ class SaveFinderWindow(QMainWindow):
         profile_name = profile_name.strip()
         self.selected_profile_name = profile_name
         save_setting(self._settings_path, APP_SETTINGS_SELECTED_PROFILE, profile_name)
+        self._clear_fresh_pc_guard(profile_name=profile_name, path=root_path)
 
         def _worker():
             ok_run = self._backup_worker(root_path, profile_name, save_root)
@@ -2746,10 +2795,13 @@ class SaveFinderWindow(QMainWindow):
                     )
                 stats = res.get("stats", {})
                 self.emit_log("SUCCESS", f"[SUCCESS] Restore complete (copied={stats.get('copied')}, total={stats.get('total')}).\n")
+                self._clear_fresh_pc_guard(profile_name=self.selected_profile_name, path=abs_target)
                 self._auto_backup_state[abs_target] = {
                     "latest_mtime": time.time(),
                     "hash": compute_directory_tree_hash(abs_target),
                 }
+                if self._auto_backup_enabled:
+                    self._spawn_auto_backup_targets_scan()
                 self._sig_trigger_profiles_refresh.emit(True, True)
             except Exception as e:
                 self.emit_log("ERROR", f"[ERROR] Restore failed: {e}\n")
@@ -2829,6 +2881,7 @@ class SaveFinderWindow(QMainWindow):
     def _spawn_auto_backup_targets_scan(self):
         def _worker():
             targets: dict[str, str] = {}
+            missing_targets: dict[str, list[str]] = {}
             try:
                 service = None
                 if self.storage_backend == "drive":
@@ -2851,8 +2904,14 @@ class SaveFinderWindow(QMainWindow):
                         if not newest:
                             continue
                         resolved = self._read_backup_manifest_path(service, newest.get("id"), fallback_save_root=None)
-                        if resolved and os.path.isdir(resolved):
+                        if not resolved:
+                            continue
+                        if os.path.isdir(resolved) and os.listdir(resolved):
                             targets[resolved] = pr["name"]
+                        else:
+                            missing_targets.setdefault(pr["name"], [])
+                            if resolved not in missing_targets[pr["name"]]:
+                                missing_targets[pr["name"]].append(resolved)
             except DriveOfflineError:
                 self._log_offline_throttled("auto-backup target scan")
                 return
@@ -2862,6 +2921,7 @@ class SaveFinderWindow(QMainWindow):
                 self.emit_log("WARN", f"[WARN] Auto-backup target scan failed: {e}\n")
 
             self._auto_backup_targets = targets
+            self._missing_cloud_save_targets = missing_targets
             self._sig_sync_watches.emit()
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -2947,6 +3007,15 @@ class SaveFinderWindow(QMainWindow):
 
     def _check_and_backup_path(self, path: str):
         try:
+            norm_path = os.path.normcase(os.path.abspath(path))
+            if norm_path in self._fresh_pc_protected_paths:
+                profile_name = self._auto_backup_targets.get(path) or self._default_backup_profile_name(path)
+                self.emit_log(
+                    "WARN",
+                    f"[GUARD] Skipped Auto-Backup for '{profile_name}' so your existing cloud save isn't overwritten. "
+                    "Restore your cloud backup or click Backup manually to resume.\n",
+                )
+                return
             current_hash = compute_directory_tree_hash(path)
             prev = self._auto_backup_state.get(path)
             if prev is not None and current_hash == prev.get("hash"):
@@ -2990,6 +3059,29 @@ class SaveFinderWindow(QMainWindow):
     def _on_known_game_launched(self, profile_name: str, game_root: str, exe_path: str):
         """Called when a launched game (possibly an updated folder) matches an existing profile."""
         self._sync_exe_launcher_if_needed(profile_name, exe_path)
+
+        # Fresh-PC Launch Guard: if this game has a cloud backup whose local save folder
+        # didn't exist before launch, pause Auto-Backup on it and alert the user so a
+        # brand-new Level 1 save can never overwrite their cloud backup.
+        missing_paths = self._missing_cloud_save_targets.get(profile_name) or []
+        if missing_paths:
+            for mp in missing_paths:
+                self._fresh_pc_protected_paths.add(os.path.normcase(os.path.abspath(mp)))
+            self._append_log(
+                "WARN",
+                f"[GUARD] '{profile_name}' was launched without a local save, but a cloud backup exists! "
+                "Auto-Backup is paused for this game so your cloud save stays safe — click Restore in SaveFinder.\n",
+            )
+            try:
+                if self._tray.isVisible():
+                    self._tray.showMessage(
+                        f"Cloud Save Exists: {profile_name}",
+                        "No local save was found before launch. Auto-Backup is paused so your cloud save stays safe — restore it in SaveFinder.",
+                        QSystemTrayIcon.Warning,
+                        7000,
+                    )
+            except Exception:
+                pass
 
     def _on_detected_game_exited(self, game_root: str):
         """Called on the main thread when an untracked game exits."""
