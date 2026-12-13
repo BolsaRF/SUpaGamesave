@@ -341,7 +341,10 @@ def drive_list_profile_backups(service, profile_folder_id: str, save_root: str |
             if parse_zip_name_for_fields(str(f.get("name", ""))).get("save_root") == expected_root
         ]
     if location_id:
-        files = [f for f in files if parse_zip_name_for_fields(str(f.get("name", ""))).get("path_id") == location_id]
+        files = [
+            f for f in files
+            if parse_zip_name_for_fields(str(f.get("name", ""))).get("path_id") in (location_id, None)
+        ]
     files.sort(key=lambda x: x.get("modifiedTime") or "", reverse=True)
     return files
 
@@ -357,7 +360,7 @@ def drive_has_sha_dedupe_match(service, profile_folder_id: str, computed_sha12: 
     resp = service.files().list(q=q, spaces="drive", fields="files(id, name)", pageSize=5).execute()
     return any(
         parse_zip_name_for_fields(str(f.get("name", ""))).get("sha12") == computed_sha12
-        and (not location_id or parse_zip_name_for_fields(str(f.get("name", ""))).get("path_id") == location_id)
+        and (not location_id or parse_zip_name_for_fields(str(f.get("name", ""))).get("path_id") in (location_id, None))
         for f in resp.get("files", [])
     )
 

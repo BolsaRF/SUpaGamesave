@@ -68,7 +68,7 @@ def list_profile_backups(profile_folder_path: str, save_root: str | None = None,
                 safe_root = drive_safe_filename_fragment(save_root)
                 if parse_zip_name_for_fields(fn).get("save_root") != safe_root:
                     continue
-            if location_id and parse_zip_name_for_fields(fn).get("path_id") != location_id:
+            if location_id and parse_zip_name_for_fields(fn).get("path_id") not in (location_id, None):
                 continue
             fp = os.path.join(profile_folder_path, fn)
             mtime = os.path.getmtime(fp)
@@ -101,7 +101,7 @@ def has_sha_dedupe_match(profile_folder_path: str, computed_sha12: str, location
     try:
         for fn in os.listdir(profile_folder_path):
             parsed = parse_zip_name_for_fields(fn)
-            if needle in fn and parsed.get("sha12") == computed_sha12 and (not location_id or parsed.get("path_id") == location_id):
+            if needle in fn and parsed.get("sha12") == computed_sha12 and (not location_id or parsed.get("path_id") in (location_id, None)):
                 return True
     except Exception as e:
         if log_callback:

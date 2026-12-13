@@ -273,6 +273,26 @@ class TestSaveFinderCore(unittest.TestCase):
         )
         self.assertEqual(set(svc._files.deleted_ids), {"f1", "f2"})
 
+        # Legacy backups without __path_<id> suffix should also be pruned when keep_count=1
+        legacy_pages = {
+            None: {
+                "files": [
+                    {"id": "old_legacy", "name": "Cinderia_20260815-214257__sha256_ef669a06b894.zip", "modifiedTime": "2026-08-15T21:42:57Z"},
+                    {"id": "new_with_path", "name": "Cinderia_20261213-110414__sha256_3283ecb4ce35__path_2c503193bcfe.zip", "modifiedTime": "2026-12-13T11:04:14Z"},
+                ]
+            }
+        }
+        svc2 = _FakeDriveService(legacy_pages)
+        drive_cleanup_old_backups(
+            svc2,
+            "prof_cinderia",
+            save_root="Cinderia",
+            keep_file_id="new_with_path",
+            location_id="2c503193bcfe",
+            keep_count=1,
+        )
+        self.assertEqual(svc2._files.deleted_ids, ["old_legacy"])
+
     def test_ludusavi_yaml_parse_and_lookup(self):
         sample_yaml = """
 "Hollow Knight":
