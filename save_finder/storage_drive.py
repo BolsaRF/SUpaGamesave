@@ -331,7 +331,7 @@ def drive_list_profile_backups(service, profile_folder_id: str, save_root: str |
     files = _list_all_drive_files(
         service,
         q=q,
-        fields="files(id, name, modifiedTime, size)",
+        fields="files(id, name, modifiedTime, size, appProperties)",
         limit=limit,
     )
     if save_root:

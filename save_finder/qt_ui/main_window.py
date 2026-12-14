@@ -540,7 +540,7 @@ class SaveFinderWindow(QMainWindow):
 
         self._targets_timer = QTimer(self)
         self._targets_timer.timeout.connect(self._refresh_auto_backup_targets_if_enabled)
-        self._targets_timer.start(180000)
+        self._targets_timer.start(1800000)  # 30 min idle refresh (manual/post-backup refreshes immediately)
 
         self._game_tracker = GameSessionTracker(
             on_game_exited=self._on_detected_game_exited,
@@ -1650,7 +1650,15 @@ class SaveFinderWindow(QMainWindow):
                 managed.setdefault(sr, []).append(b)
         return backups, managed
 
-    def _read_backup_manifest_path(self, service, backup_file_id: str, fallback_save_root: str | None = None) -> str | None:
+    def _read_backup_manifest_path(
+        self,
+        service,
+        backup_file_id: str,
+        fallback_save_root: str | None = None,
+        app_properties: dict | None = None,
+    ) -> str | None:
+        if isinstance(app_properties, dict) and app_properties.get("original_save_path"):
+            return normalize_save_path_for_current_user(str(app_properties["original_save_path"]))
         is_local = backup_file_id and os.path.exists(str(backup_file_id))
         if service is not None and not is_local:
             fast_path = drive_get_app_property(service, backup_file_id, "original_save_path")
@@ -2094,7 +2102,12 @@ class SaveFinderWindow(QMainWindow):
                 if newest:
                     target_dir = local_dir
                     if not target_dir:
-                        target_dir = self._read_backup_manifest_path(service, newest.get("id"), fallback_save_root=None)
+                        target_dir = self._read_backup_manifest_path(
+                            service,
+                            newest.get("id"),
+                            fallback_save_root=None,
+                            app_properties=newest.get("appProperties"),
+                        )
                     if target_dir:
                         has_local_files = os.path.isdir(target_dir) and bool(os.listdir(target_dir))
                         if not has_local_files:
@@ -2286,7 +2299,12 @@ class SaveFinderWindow(QMainWindow):
                         for _sr, files in managed.items():
                             newest = _pick_newest_by_modifiedTime(files)
                             if newest:
-                                resolved = self._read_backup_manifest_path(service, newest.get("id"), fallback_save_root=None)
+                                resolved = self._read_backup_manifest_path(
+                                    service,
+                                    newest.get("id"),
+                                    fallback_save_root=None,
+                                    app_properties=newest.get("appProperties"),
+                                )
                                 if resolved and os.path.isdir(resolved):
                                     targets[resolved] = pr["name"]
                 except Exception as e:
@@ -2914,7 +2932,12 @@ class SaveFinderWindow(QMainWindow):
                         newest = _pick_newest_by_modifiedTime(files)
                         if not newest:
                             continue
-                        resolved = self._read_backup_manifest_path(service, newest.get("id"), fallback_save_root=None)
+                        resolved = self._read_backup_manifest_path(
+                            service,
+                            newest.get("id"),
+                            fallback_save_root=None,
+                            app_properties=newest.get("appProperties"),
+                        )
                         if not resolved:
                             continue
                         if os.path.isdir(resolved) and os.listdir(resolved):
