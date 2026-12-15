@@ -63,11 +63,11 @@ class ExclusionsDialog(QDialog):
         btn_refresh.setToolTip("Re-scan currently running background apps")
         btn_refresh.clicked.connect(self._refresh_running)
 
-        btn_add_exe = QPushButton("+ Add .exe")
+        btn_add_exe = QPushButton("Add .exe")
         btn_add_exe.setIcon(svg_icon("plus", 13))
         btn_add_exe.clicked.connect(self._add_exe)
 
-        btn_add_dir = QPushButton("+ Add Folder")
+        btn_add_dir = QPushButton("Add Folder")
         btn_add_dir.setIcon(svg_icon("folder", 13))
         btn_add_dir.clicked.connect(self._add_folder)
 
@@ -79,6 +79,24 @@ class ExclusionsDialog(QDialog):
         bar.addWidget(btn_add_exe)
         bar.addWidget(btn_add_dir)
         root.addLayout(bar)
+
+        # Quick bulk actions row (applies to all visible/filtered items)
+        bulk_row = QHBoxLayout()
+        bulk_row.setSpacing(6)
+        btn_check_all = QPushButton("Exclude All")
+        btn_check_all.setObjectName("SmallBtn")
+        btn_check_all.setToolTip("Check all visible apps in the list")
+        btn_check_all.clicked.connect(lambda: self._set_all_visible(True))
+
+        btn_uncheck_all = QPushButton("Uncheck All")
+        btn_uncheck_all.setObjectName("SmallBtn")
+        btn_uncheck_all.setToolTip("Uncheck all visible apps in the list")
+        btn_uncheck_all.clicked.connect(lambda: self._set_all_visible(False))
+
+        bulk_row.addWidget(btn_check_all)
+        bulk_row.addWidget(btn_uncheck_all)
+        bulk_row.addStretch()
+        root.addLayout(bulk_row)
 
         # Checklist
         self.list_widget = QListWidget()
@@ -177,6 +195,21 @@ class ExclusionsDialog(QDialog):
             self._excluded.add(str(key))
         else:
             self._excluded.discard(str(key))
+        self._update_status()
+
+    def _set_all_visible(self, checked: bool):
+        self._rebuilding = True
+        state = Qt.Checked if checked else Qt.Unchecked
+        for i in range(self.list_widget.count()):
+            item = self.list_widget.item(i)
+            key = item.data(Qt.UserRole)
+            item.setCheckState(state)
+            if key:
+                if checked:
+                    self._excluded.add(str(key))
+                else:
+                    self._excluded.discard(str(key))
+        self._rebuilding = False
         self._update_status()
 
     def _update_status(self):
