@@ -32,6 +32,8 @@ _IGNORED_EXES = {
     "galaxyclient.exe", "playnite.desktopapp.exe", "playnite.fullscreenapp.exe",
     "battle.net.exe", "riotclientservices.exe", "xboxpcapp.exe", "gamingservices.exe",
     "obs64.exe", "obs32.exe", "nvidia share.exe", "nvcontainer.exe", "geforceexperience.exe",
+    "nvidia app.exe", "nvidia overlay.exe", "wallpaper32.exe", "wallpaper64.exe", "ui32.exe",
+    "legionspace.exe", "stove.exe", "stovelauncher.exe",
     "python.exe", "pythonw.exe", "savefinder.exe",
     "winword.exe", "excel.exe", "powerpnt.exe", "outlook.exe", "acrobat.exe",
     "photoshop.exe", "premiere.exe", "afterfx.exe", "blender.exe", "gimp-2.10.exe",
@@ -122,9 +124,20 @@ def _is_system_or_app_path(exe_path: str) -> bool:
     for pf in (os.environ.get("ProgramFiles", ""), os.environ.get("ProgramFiles(x86)", "")):
         if pf:
             pf_norm = os.path.normcase(pf)
-            for sub in ("windowsapps", "common files", "microsoft", "google", "mozilla firefox", "videolan"):
+            for sub in (
+                "windowsapps", "common files", "microsoft", "google", "mozilla firefox",
+                "videolan", "nvidia corporation", "lenovo", "razer", "corsair", "asus",
+            ):
                 if norm.startswith(os.path.join(pf_norm, sub) + os.sep):
                     return True
+    for bad_seg in (
+        f"{os.sep}wallpaper_engine{os.sep}",
+        f"{os.sep}legionspace{os.sep}",
+        f"{os.sep}nvidia app{os.sep}",
+        f"{os.sep}smilegate{os.sep}stove{os.sep}",
+    ):
+        if bad_seg in norm:
+            return True
     return False
 
 
@@ -350,10 +363,10 @@ class GameSessionTracker:
         self._on_game_exited = on_game_exited
         self._on_known_game_launched = on_known_game_launched
         self._steam_roots = get_steam_library_folders()
-        self._active_pid: int | None = None
-        self._active_game_root: str | None = None
-        self._active_exe_path: str | None = None
-        self._active_started_at: float = 0.0
+        # Track concurrent active game roots -> set of PIDs so a background launcher
+        # or Unreal bootstrapper never blocks detecting the actual foreground game.
+        self._active_sessions: dict[str, set[int]] = {}
+        self._active_raw_roots: dict[str, str] = {}
         self._seen_roots: set[str] = load_seen_games()
         self.last_exe_by_root: dict[str, str] = {}
 
@@ -366,19 +379,21 @@ class GameSessionTracker:
         mark_game_seen(game_root)
 
     def poll(self, known_profiles: set[str] | dict[str, str]):
-        """Check active game exit or detect a newly launched untracked game."""
-        # 1. If we're currently tracking an active game session, wait for it to exit
-        if self._active_pid is not None and self._active_game_root is not None:
-            if not is_pid_running(self._active_pid):
-                exited_root = self._active_game_root
-                self._active_pid = None
-                self._active_game_root = None
-                self._active_exe_path = None
-                self.mark_seen(exited_root)
-                self._on_game_exited(exited_root)
-            return
+        """Check active game exits AND detect any newly launched foreground game."""
+        # 1. Check all tracked sessions; fire exit only when ALL PIDs for a game root have exited
+        for norm_root in list(self._active_sessions.keys()):
+            pids = self._active_sessions.get(norm_root) or set()
+            alive = {p for p in pids if is_pid_running(p)}
+            if alive:
+                self._active_sessions[norm_root] = alive
+            else:
+                self._active_sessions.pop(norm_root, None)
+                exited_root = self._active_raw_roots.pop(norm_root, None)
+                if exited_root:
+                    self.mark_seen(exited_root)
+                    self._on_game_exited(exited_root)
 
-        # 2. Otherwise inspect the foreground window
+        # 2. Always inspect the current foreground window (even if another session is open)
         pid, exe_path, is_fs = get_foreground_process_info()
         if not pid or not exe_path:
             return
@@ -418,8 +433,6 @@ class GameSessionTracker:
         if self.is_seen(game_root):
             return
 
-        self._active_pid = pid
-        self._active_game_root = game_root
-        self._active_exe_path = exe_path
-        self._active_started_at = time.time()
+        self._active_sessions.setdefault(norm_root, set()).add(pid)
+        self._active_raw_roots[norm_root] = game_root
         self.last_exe_by_root[norm_root] = exe_path
