@@ -163,6 +163,10 @@ class SettingsDialog(QDialog):
         self.tray_notify_cb.setChecked(bool(parent.tray_notifications_enabled))
         sc_lay.addWidget(self.tray_notify_cb)
 
+        self.close_to_tray_cb = QCheckBox("Close button (X) minimizes to system tray (use File -> Exit or tray to quit)")
+        self.close_to_tray_cb.setChecked(bool(parent.close_to_tray))
+        sc_lay.addWidget(self.close_to_tray_cb)
+
         row_detect = QHBoxLayout()
         lbl_det = QLabel("Auto-detect new games:")
         lbl_det.setFixedWidth(150)
@@ -288,5 +292,6 @@ class SettingsDialog(QDialog):
             start_at_login=self.start_login_cb.isChecked(),
             tray_notifications=self.tray_notify_cb.isChecked(),
             game_detect_mode=detect_mode,
+            close_to_tray=self.close_to_tray_cb.isChecked(),
         )
         self.accept()

@@ -64,6 +64,7 @@ from save_finder import __version__
 from save_finder.app_config import (
     APP_SETTINGS_AUTO_BACKUP,
     APP_SETTINGS_CLEAN_RESTORE,
+    APP_SETTINGS_CLOSE_TO_TRAY,
     APP_SETTINGS_FILE,
     APP_SETTINGS_GAME_DETECT_MODE,
     APP_SETTINGS_LOCAL_ROOT,
@@ -505,6 +506,7 @@ class SaveFinderWindow(QMainWindow):
         self.clean_restore_enabled: bool = load_setting(self._settings_path, APP_SETTINGS_CLEAN_RESTORE, "0") == "1"
         self.ludusavi_enabled: bool = load_setting(self._settings_path, APP_SETTINGS_LUDUSAVI_ENABLED, "1") == "1"
         self.tray_notifications_enabled: bool = load_setting(self._settings_path, APP_SETTINGS_TRAY_NOTIFICATIONS, "1") == "1"
+        self.close_to_tray: bool = load_setting(self._settings_path, APP_SETTINGS_CLOSE_TO_TRAY, "1") == "1"
         saved_detect = (load_setting(self._settings_path, APP_SETTINGS_GAME_DETECT_MODE, "notify") or "notify").lower()
         self.game_detect_mode: str = saved_detect if saved_detect in ("off", "notify", "auto") else "notify"
         try:
@@ -1091,32 +1093,16 @@ class SaveFinderWindow(QMainWindow):
 
     def closeEvent(self, event):
         self._save_window_state()
-        if self._quitting:
-            self._stop_watches()
-            self._tray.hide()
-            event.accept()
-            return
-
-        reply = QMessageBox.question(
-            self,
-            "Exit SaveFinder",
-            "Leave SaveFinder running in the background (system tray)?\n\n"
-            "Click Yes to minimize to tray, No to exit completely.",
-            QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
-            QMessageBox.Yes,
-        )
-        if reply == QMessageBox.Cancel:
-            event.ignore()
-            return
-        if reply == QMessageBox.Yes:
-            event.ignore()
-            self._minimize_to_tray()
-        else:
+        if self._quitting or not self.close_to_tray:
             self._quitting = True
             self._stop_watches()
             self._tray.hide()
             event.accept()
             QTimer.singleShot(0, QApplication.quit)
+            return
+
+        event.ignore()
+        self._minimize_to_tray()
 
     def _minimize_to_tray(self):
         self.hide()
@@ -1183,6 +1169,7 @@ class SaveFinderWindow(QMainWindow):
         start_at_login: bool,
         tray_notifications: bool = True,
         game_detect_mode: str = "notify",
+        close_to_tray: bool = True,
     ):
         backend_changed = storage_backend.lower() != self.storage_backend
         new_local = localfs_backups_root(local_root or None, script_dir=get_app_dir())
@@ -1213,6 +1200,9 @@ class SaveFinderWindow(QMainWindow):
 
         self.tray_notifications_enabled = bool(tray_notifications)
         save_setting(self._settings_path, APP_SETTINGS_TRAY_NOTIFICATIONS, "1" if self.tray_notifications_enabled else "0")
+
+        self.close_to_tray = bool(close_to_tray)
+        save_setting(self._settings_path, APP_SETTINGS_CLOSE_TO_TRAY, "1" if self.close_to_tray else "0")
 
         if game_detect_mode in ("off", "notify", "auto"):
             self.game_detect_mode = game_detect_mode

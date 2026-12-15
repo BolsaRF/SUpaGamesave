@@ -20,6 +20,7 @@ APP_SETTINGS_LUDUSAVI_ENABLED = "ludusavi_enabled"
 APP_SETTINGS_PROFILE_VIEW_MODE = "profile_view_mode"
 APP_SETTINGS_TRAY_NOTIFICATIONS = "tray_notifications"
 APP_SETTINGS_GAME_DETECT_MODE = "game_detect_mode"
+APP_SETTINGS_CLOSE_TO_TRAY = "close_to_tray"
 
 
 def get_app_dir() -> str:
