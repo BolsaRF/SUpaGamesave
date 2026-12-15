@@ -15,6 +15,7 @@ from save_finder.game_detector import (
     list_running_user_apps,
     load_excluded_entries,
     save_excluded_entries,
+    seed_initial_exclusions_if_needed,
 )
 from save_finder.game_icons import (
     clean_profile_name_for_search,
@@ -564,6 +565,27 @@ class TestSaveFinderCore(unittest.TestCase):
                 # Remove exclusion -> detected again
                 save_excluded_entries(set())
                 self.assertIsNotNone(detect_game_root_from_exe(str(exe_path), steam_common_roots=[]))
+
+                # First-run seeding auto-excludes background utilities but skips real games
+                if fake_json.exists():
+                    fake_json.unlink()
+                util_exe = tmp_path / "BackgroundUtil.exe"
+                util_exe.write_bytes(b"MZ")
+                orig_list_fn = game_detector.list_running_user_apps
+                game_detector.list_running_user_apps = lambda: [
+                    {"name": "BackgroundUtil.exe", "exe_path": str(util_exe), "norm_exe": os.path.normcase(str(util_exe))},
+                    {"name": "MyExcludedApp.exe", "exe_path": str(exe_path), "norm_exe": os.path.normcase(str(exe_path))},
+                ]
+                try:
+                    added = seed_initial_exclusions_if_needed()
+                    self.assertEqual(added, 1)
+                    seeded = load_excluded_entries()
+                    self.assertIn(os.path.normcase(str(util_exe)), seeded)
+                    self.assertNotIn(os.path.normcase(str(exe_path)), seeded)
+                    # Second call does nothing since excluded_games.json already exists
+                    self.assertEqual(seed_initial_exclusions_if_needed(), 0)
+                finally:
+                    game_detector.list_running_user_apps = orig_list_fn
             finally:
                 game_detector._excluded_games_path = orig_fn
 

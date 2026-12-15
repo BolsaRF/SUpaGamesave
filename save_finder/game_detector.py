@@ -472,6 +472,32 @@ def list_running_user_apps() -> list[dict]:
         return []
 
 
+def seed_initial_exclusions_if_needed() -> int:
+    """On first launch (when excluded_games.json doesn't exist yet), automatically
+    exclude currently running background non-game apps so a fresh PC needs zero setup.
+
+    Returns the number of auto-excluded apps (0 if already initialized).
+    """
+    path = _excluded_games_path()
+    if os.path.exists(path):
+        return 0
+
+    running = list_running_user_apps()
+    steam_roots = get_steam_library_folders()
+    initial: set[str] = set()
+    for app in running:
+        exe_path = app.get("exe_path") or ""
+        if not exe_path:
+            continue
+        # Safety check: never auto-exclude a real game that happens to be open on first launch
+        if detect_game_root_from_exe(exe_path, is_fullscreen=False, steam_common_roots=steam_roots) is not None:
+            continue
+        initial.add(app["norm_exe"])
+
+    save_excluded_entries(initial)
+    return len(initial)
+
+
 def _seen_games_path() -> str:
     return os.path.join(get_app_dir(), _SEEN_GAMES_FILE)
 

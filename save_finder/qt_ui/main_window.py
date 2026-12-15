@@ -91,7 +91,7 @@ from save_finder.hashing import (
     is_transient_save_junk,
     parse_zip_name_for_fields,
 )
-from save_finder.game_detector import GameSessionTracker
+from save_finder.game_detector import GameSessionTracker, seed_initial_exclusions_if_needed
 from save_finder.game_icons import (
     fetch_profile_icon,
     get_cached_icon_path,
@@ -564,6 +564,19 @@ class SaveFinderWindow(QMainWindow):
 
         self._append_log("INFO", "[READY] SaveFinder started.\n")
         self._update_status_bar()
+
+        def _seed_exclusions_bg():
+            try:
+                added = seed_initial_exclusions_if_needed()
+                if added > 0:
+                    self.emit_log(
+                        "INFO",
+                        f"[GAME-DETECT] First run: auto-excluded {added} running background app(s) (editable in Settings -> Exclusions).\n",
+                    )
+            except Exception:
+                pass
+
+        threading.Thread(target=_seed_exclusions_bg, daemon=True).start()
 
         QTimer.singleShot(300, lambda: self.refresh_profiles_ui(full_rescan=True, interactive=False))
         QTimer.singleShot(1500, self._refresh_auto_backup_targets_if_enabled)
