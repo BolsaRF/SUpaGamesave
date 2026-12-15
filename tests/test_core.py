@@ -8,7 +8,14 @@ import zipfile
 from pathlib import Path
 
 from save_finder.app_config import _resolve_windowless_python
-from save_finder.game_detector import detect_game_root_from_exe
+import save_finder.game_detector as game_detector
+from save_finder.game_detector import (
+    detect_game_root_from_exe,
+    is_user_excluded,
+    list_running_user_apps,
+    load_excluded_entries,
+    save_excluded_entries,
+)
 from save_finder.game_icons import (
     clean_profile_name_for_search,
     normalize_game_match_key,
@@ -526,6 +533,42 @@ class TestSaveFinderCore(unittest.TestCase):
             self.assertNotIn("contents/Player.log", names)
             self.assertNotIn("contents/autosave.tmp", names)
             self.assertNotIn("contents/Crashes/crash.dmp", names)
+
+    def test_user_exclusions_and_running_apps_scan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            game_dir = tmp_path / "MyExcludedApp"
+            game_dir.mkdir()
+            exe_path = game_dir / "MyExcludedApp.exe"
+            exe_path.write_bytes(b"MZ")
+            (game_dir / "UnityPlayer.dll").write_bytes(b"MZ")
+
+            orig_fn = game_detector._excluded_games_path
+            fake_json = tmp_path / "excluded_games.json"
+            game_detector._excluded_games_path = lambda: str(fake_json)
+            try:
+                # Initially detected as a game
+                self.assertIsNotNone(detect_game_root_from_exe(str(exe_path), steam_common_roots=[]))
+
+                # Exclude by exe path
+                save_excluded_entries({str(exe_path)})
+                loaded = load_excluded_entries()
+                self.assertTrue(is_user_excluded(str(exe_path), str(game_dir), excluded=loaded))
+                self.assertIsNone(detect_game_root_from_exe(str(exe_path), steam_common_roots=[]))
+
+                # Exclude by parent folder
+                save_excluded_entries({str(game_dir)})
+                self.assertTrue(is_user_excluded(str(exe_path), str(game_dir)))
+                self.assertIsNone(detect_game_root_from_exe(str(exe_path), steam_common_roots=[]))
+
+                # Remove exclusion -> detected again
+                save_excluded_entries(set())
+                self.assertIsNotNone(detect_game_root_from_exe(str(exe_path), steam_common_roots=[]))
+            finally:
+                game_detector._excluded_games_path = orig_fn
+
+        running = list_running_user_apps()
+        self.assertIsInstance(running, list)
 
 
 if __name__ == "__main__":

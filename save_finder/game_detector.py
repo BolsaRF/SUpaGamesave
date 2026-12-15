@@ -17,6 +17,7 @@ from .app_config import get_app_dir
 from .game_icons import normalize_game_match_key
 
 _SEEN_GAMES_FILE = "seen_games.json"
+_EXCLUDED_GAMES_FILE = "excluded_games.json"
 
 # Common non-game executables that should never be treated as games
 _IGNORED_EXES = {
@@ -218,17 +219,24 @@ def detect_game_root_from_exe(
     if _is_system_or_app_path(exe_path):
         return None
 
+    # 0. Respect user-configured exclusions (excluded_games.json)
+    if is_user_excluded(exe_path):
+        return None
+
     steam_roots = steam_common_roots if steam_common_roots is not None else get_steam_library_folders()
     exe_norm = os.path.normcase(os.path.abspath(exe_path))
 
     # 1. Inside a known Steam library -> definitely a game
     for common in steam_roots:
         if exe_norm.startswith(common + os.sep):
-            return _resolve_game_root(exe_path, steam_roots)
+            root = _resolve_game_root(exe_path, steam_roots)
+            return None if is_user_excluded(exe_path, root) else root
 
     # 2. Check game fingerprints in exe dir and resolved game root
     exe_dir = os.path.dirname(os.path.abspath(exe_path))
     game_root = _resolve_game_root(exe_path, steam_roots)
+    if is_user_excluded(exe_path, game_root):
+        return None
     if "-win64-shipping.exe" in exe_name or "-win32-shipping.exe" in exe_name:
         return game_root
     if _has_game_fingerprints(exe_dir) or (game_root != exe_dir and _has_game_fingerprints(game_root)):
@@ -328,6 +336,140 @@ def is_pid_running(pid: int) -> bool:
             kernel32.CloseHandle(handle)
     except Exception:
         return False
+
+
+def _excluded_games_path() -> str:
+    return os.path.join(get_app_dir(), _EXCLUDED_GAMES_FILE)
+
+
+def load_excluded_entries() -> set[str]:
+    """Load user-configured Auto-Detect exclusions (exe names, exe paths, or folder paths)."""
+    try:
+        with open(_excluded_games_path(), "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, list):
+                out: set[str] = set()
+                for item in data:
+                    s = str(item or "").strip()
+                    if not s:
+                        continue
+                    if os.sep in s or "/" in s or ":" in s:
+                        out.add(os.path.normcase(os.path.abspath(s)))
+                    else:
+                        out.add(s.lower())
+                return out
+    except Exception:
+        pass
+    return set()
+
+
+def save_excluded_entries(entries: set[str] | list[str]):
+    cleaned: set[str] = set()
+    for item in entries or []:
+        s = str(item or "").strip()
+        if not s:
+            continue
+        if os.sep in s or "/" in s or ":" in s:
+            cleaned.add(os.path.normcase(os.path.abspath(s)))
+        else:
+            cleaned.add(s.lower())
+    try:
+        os.makedirs(os.path.dirname(_excluded_games_path()) or ".", exist_ok=True)
+        with open(_excluded_games_path(), "w", encoding="utf-8") as f:
+            json.dump(sorted(cleaned), f, indent=2)
+    except Exception:
+        pass
+
+
+def is_user_excluded(
+    exe_path: str,
+    game_root: str | None = None,
+    excluded: set[str] | None = None,
+) -> bool:
+    """Return True if exe_path or game_root matches any user exclusion entry."""
+    items = excluded if excluded is not None else load_excluded_entries()
+    if not items or not exe_path:
+        return False
+    exe_base = os.path.basename(exe_path).lower()
+    if exe_base in items:
+        return True
+    norm_exe = os.path.normcase(os.path.abspath(exe_path))
+    if norm_exe in items:
+        return True
+    norm_root = os.path.normcase(os.path.abspath(game_root)) if game_root else ""
+    if norm_root and norm_root in items:
+        return True
+    for entry in items:
+        if os.sep in entry or ":" in entry:
+            prefix = entry.rstrip("\\/") + os.sep
+            if norm_exe.startswith(prefix) or (norm_root and norm_root.startswith(prefix)):
+                return True
+    return False
+
+
+def list_running_user_apps() -> list[dict]:
+    """Enumerate currently running non-system Windows user apps (zero extra dependencies)."""
+    if os.name != "nt":
+        return []
+    try:
+        kernel32 = ctypes.windll.kernel32
+        psapi = ctypes.windll.psapi
+
+        arr_size = 4096
+        pids = (ctypes.wintypes.DWORD * arr_size)()
+        bytes_returned = ctypes.wintypes.DWORD()
+        if not psapi.EnumProcesses(ctypes.byref(pids), ctypes.sizeof(pids), ctypes.byref(bytes_returned)):
+            return []
+
+        count = bytes_returned.value // ctypes.sizeof(ctypes.wintypes.DWORD)
+        windir = os.path.normcase(os.environ.get("WINDIR", r"C:\Windows")) + os.sep
+        seen_exes: set[str] = set()
+        results: list[dict] = []
+
+        for i in range(count):
+            pid = int(pids[i])
+            if pid <= 4:
+                continue
+            handle = kernel32.OpenProcess(0x1000, False, pid)
+            if not handle:
+                continue
+            try:
+                buf = ctypes.create_unicode_buffer(1024)
+                size = ctypes.wintypes.DWORD(len(buf))
+                if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                    continue
+                exe_path = buf.value
+            finally:
+                kernel32.CloseHandle(handle)
+
+            if not exe_path:
+                continue
+            norm_exe = os.path.normcase(os.path.abspath(exe_path))
+            if norm_exe in seen_exes:
+                continue
+            # Filter out Windows core system processes and SaveFinder itself
+            if norm_exe.startswith(windir):
+                continue
+            exe_name = os.path.basename(exe_path)
+            if exe_name.lower() in {"savefinder.exe", "python.exe", "pythonw.exe", "conhost.exe"}:
+                continue
+
+            seen_exes.add(norm_exe)
+            folder = os.path.dirname(os.path.abspath(exe_path))
+            results.append(
+                {
+                    "name": exe_name,
+                    "folder_name": os.path.basename(folder),
+                    "exe_path": os.path.normpath(exe_path),
+                    "norm_exe": norm_exe,
+                    "folder_path": folder,
+                }
+            )
+
+        results.sort(key=lambda d: (d["name"].lower(), d["exe_path"].lower()))
+        return results
+    except Exception:
+        return []
 
 
 def _seen_games_path() -> str:

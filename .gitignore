@@ -17,6 +17,7 @@ save_finder/save_finder_debug.log
 save_finder/emu_id_cache.json
 save_finder/ludusavi_index.json
 save_finder/seen_games.json
+save_finder/excluded_games.json
 save_finder/game_launchers.json
 save_finder/icon_cache/
 save_finder/backups/

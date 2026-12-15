@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..ludusavi import refresh_manifest_index
+from .exclusions_dialog import ExclusionsDialog
 from .theme import svg_icon
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -178,8 +179,14 @@ class SettingsDialog(QDialog):
             1,
         )
         self.game_detect_combo.setCurrentIndex(cur_idx)
+        btn_exclusions = QPushButton("Exclusions...")
+        btn_exclusions.setIcon(svg_icon("settings", 13))
+        btn_exclusions.setToolTip("Exclude running background apps or folders from Game Auto-Detect")
+        btn_exclusions.clicked.connect(self._open_exclusions)
         row_detect.addWidget(lbl_det)
         row_detect.addWidget(self.game_detect_combo, 1)
+        row_detect.addSpacing(6)
+        row_detect.addWidget(btn_exclusions)
         sc_lay.addLayout(row_detect)
 
         root.addWidget(scan_card)
@@ -246,6 +253,10 @@ class SettingsDialog(QDialog):
         sel = QFileDialog.getExistingDirectory(self, "Select Temp Folder", self.temp_dir_edit.text())
         if sel:
             self.temp_dir_edit.setText(os.path.normpath(sel))
+
+    def _open_exclusions(self):
+        dlg = ExclusionsDialog(self)
+        dlg.exec()
 
     def _update_manifest(self):
         self.update_manifest_btn.setEnabled(False)
