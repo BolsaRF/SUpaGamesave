@@ -605,12 +605,15 @@ class SaveFinderWindow(QMainWindow):
         act_refresh.triggered.connect(lambda: self.refresh_profiles_ui(full_rescan=True))
         act_backup_all = QAction("Backup All Profiles", self)
         act_backup_all.triggered.connect(self.backup_all_profiles)
+        act_restore_all = QAction("Restore All Profiles...", self)
+        act_restore_all.triggered.connect(self.restore_all_profiles)
         act_storage = QAction("View Storage Root", self)
         act_storage.triggered.connect(self.view_storage_root)
         act_manifest = QAction("Update Ludusavi Manifest", self)
         act_manifest.triggered.connect(self._update_manifest_async)
         tools_menu.addAction(act_refresh)
         tools_menu.addAction(act_backup_all)
+        tools_menu.addAction(act_restore_all)
         tools_menu.addAction(act_storage)
         tools_menu.addSeparator()
         tools_menu.addAction(act_manifest)
@@ -2324,6 +2327,131 @@ class SaveFinderWindow(QMainWindow):
             self.emit_log("SUCCESS", f"[BACKUP-ALL] Finished checking {len(targets)} folder(s) ({done} succeeded).\n")
             self._cached_profile_info = None
             self._sig_trigger_profiles_refresh.emit(True, True)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def restore_all_profiles(self):
+        """Restore the newest backup for every profile to its original save folder (creating missing folders)."""
+        reply = QMessageBox.question(
+            self,
+            "Restore All Profiles",
+            "Restore the newest backup for every profile to its original save folder?\n\n"
+            "• Missing save folders will be created automatically (adapted to your current Windows username).\n"
+            "• Folders that already match the cloud backup (same SHA-256) will be skipped.\n"
+            "• Existing folders with different files will get a safety backup first.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+
+        self._append_log("INFO", "[RESTORE-ALL] Scanning profiles to restore...\n")
+        self._sig_progress.emit("Scanning profiles for Restore All...", 0.02)
+
+        def _worker():
+            restored = 0
+            skipped = 0
+            failed = 0
+            try:
+                service = None
+                if self.storage_backend == "drive":
+                    if not _drive_enabled():
+                        self.emit_log("ERROR", "[RESTORE-ALL] Google Drive is not configured.\n")
+                        return
+                    creds = drive_get_credentials(interactive=True)
+                    service = drive_get_service(creds)
+                    app_id = self._cached_app_folder_id or drive_get_or_create_app_folder(service)
+                    self._cached_app_folder_id = app_id
+                    self._drive_connected = True
+                    self._drive_offline = False
+                    profiles = drive_list_profiles(service, app_id)
+                else:
+                    profiles = localfs_list_profiles(self.local_backups_root)
+
+                jobs: list[tuple[str, dict, str]] = []
+                for pr in profiles or []:
+                    _bks, managed = self._list_profile_backups_grouped(service, pr["id"])
+                    for _sr, files in managed.items():
+                        newest = _pick_newest_by_modifiedTime(files)
+                        if not newest:
+                            continue
+                        target_dir = self._read_backup_manifest_path(
+                            service,
+                            newest.get("id"),
+                            fallback_save_root=None,
+                            app_properties=newest.get("appProperties"),
+                        )
+                        if target_dir:
+                            jobs.append((pr["name"], newest, target_dir))
+
+                if not jobs:
+                    self.emit_log("WARN", "[RESTORE-ALL] No backups with resolvable original save paths found.\n")
+                    return
+
+                total = len(jobs)
+                for idx, (prof_name, backup_entry, target_dir) in enumerate(jobs, start=1):
+                    self._sig_progress.emit(f"Restore All ({idx}/{total}): {prof_name}", idx / max(1, total))
+                    abs_target = os.path.abspath(target_dir)
+                    self._restore_in_progress.add(abs_target)
+                    try:
+                        # Skip if local folder already exists and matches cloud SHA-256
+                        parsed = parse_zip_name_for_fields(str(backup_entry.get("name", "")))
+                        cloud_sha12 = parsed.get("sha12")
+                        has_local = os.path.isdir(target_dir) and bool(os.listdir(target_dir))
+                        if has_local and cloud_sha12:
+                            local_sha12 = compute_directory_tree_hash(target_dir)[:ZIP_SHA256_PREFIX_LEN]
+                            if local_sha12 == cloud_sha12:
+                                self.emit_log("INFO", f"[RESTORE-ALL] Skipped '{prof_name}' (already up to date).\n")
+                                self._clear_fresh_pc_guard(profile_name=prof_name, path=abs_target)
+                                skipped += 1
+                                continue
+
+                        os.makedirs(target_dir, exist_ok=True)
+                        if has_local:
+                            sr = self._detected_save_root_name(target_dir)
+                            self.emit_log("INFO", f"[SAFETY] Backing up current state of '{prof_name}' before restoring...\n")
+                            self._backup_worker(target_dir, prof_name, sr, skip_cleanup=True, interactive=False)
+
+                        if self.storage_backend == "drive":
+                            drive_restore_backup_zip(
+                                service,
+                                backup_entry["id"],
+                                target_dir,
+                                temp_dir=self._active_temp_dir(),
+                                clean_target=self.clean_restore_enabled,
+                            )
+                        else:
+                            localfs_restore_backup_zip(
+                                str(backup_entry["id"]),
+                                target_dir,
+                                temp_dir=self._active_temp_dir(),
+                                clean_target=self.clean_restore_enabled,
+                            )
+
+                        self._clear_fresh_pc_guard(profile_name=prof_name, path=abs_target)
+                        self._auto_backup_state[abs_target] = {
+                            "latest_mtime": time.time(),
+                            "hash": compute_directory_tree_hash(abs_target),
+                        }
+                        self.emit_log("SUCCESS", f"[RESTORE-ALL] Restored '{prof_name}' -> {target_dir}\n")
+                        restored += 1
+                    except Exception as e:
+                        self.emit_log("ERROR", f"[RESTORE-ALL] Failed restoring '{prof_name}': {e}\n")
+                        failed += 1
+                    finally:
+                        self._restore_in_progress.discard(abs_target)
+
+                self.emit_log(
+                    "SUCCESS",
+                    f"[RESTORE-ALL] Finished: {restored} restored, {skipped} already up to date, {failed} failed.\n",
+                )
+                if self._auto_backup_enabled:
+                    self._spawn_auto_backup_targets_scan()
+                self._sig_trigger_profiles_refresh.emit(True, True)
+            except Exception as e:
+                self.emit_log("ERROR", f"[RESTORE-ALL] Aborted: {e}\n")
+            finally:
+                self._sig_progress_reset.emit()
 
         threading.Thread(target=_worker, daemon=True).start()
 
