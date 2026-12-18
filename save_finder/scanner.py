@@ -192,27 +192,56 @@ def get_executable_keywords(game_directory):
     return list(set(keywords))
 
 
+def _keyword_matches_name(keyword: str, name_lower: str) -> bool:
+    """Match a keyword against a folder/path segment without short-substring spam
+    (e.g. Unreal project codename 'ds' must NOT match 'TheOuterWorlds2' or 'FeedSessions')."""
+    kw = (keyword or "").strip().lower()
+    if not kw or not name_lower:
+        return False
+    if len(kw) < 3:
+        return name_lower == kw
+    if len(kw) == 3:
+        return re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", name_lower) is not None
+    return kw in name_lower
+
+
 def get_unreal_project_name(game_directory):
     """Detect Unreal-style directories and extract the internal Project folder name."""
     keywords = []
+    ignore_dirs = {
+        "engine",
+        "binaries",
+        "content",
+        "saved",
+        "config",
+        "plugins",
+        "extras",
+        "build",
+        "intermediate",
+        "_commonredist",
+        "commonredist",
+        "redist",
+        "deluxepack",
+        "bonus",
+        "_bonus",
+        "dlc",
+        "soundtrack",
+        "artbook",
+        "digitalartbook",
+        "mods",
+        "docs",
+        "tools",
+        "sdk",
+        "support",
+    }
 
     for root, dirs, files in os.walk(game_directory):
         dirs_lower = [d.lower() for d in dirs]
         if "engine" in dirs_lower:
             for d in dirs:
-                ignore_dirs = [
-                    "engine",
-                    "binaries",
-                    "content",
-                    "saved",
-                    "config",
-                    "plugins",
-                    "extras",
-                    "build",
-                    "intermediate",
-                ]
-                if d.lower() not in ignore_dirs:
-                    keywords.append(d.lower())
+                low = d.lower()
+                if low not in ignore_dirs and not low.startswith("_"):
+                    keywords.append(low)
 
     return list(set(keywords))
 
@@ -434,7 +463,7 @@ def run_save_finder(game_directory, log_callback, success_callback, use_ludusavi
                 continue
 
             if any(
-                term in name for name in nested_names for term in all_search_terms
+                _keyword_matches_name(term, name) for name in nested_names for term in all_search_terms
             ):
                 log_callback(f"   [SCAN] Found content match under '{label}': {id_folder}\n")
                 verified_save_directories.append((id_folder, 90))
@@ -498,7 +527,8 @@ def run_save_finder(game_directory, log_callback, success_callback, use_ludusavi
                     continue
 
                 for d in dirnames:
-                    if any(term in d.lower() for term in all_search_terms):
+                    dl = d.lower()
+                    if any(_keyword_matches_name(term, dl) for term in all_search_terms):
                         candidate_paths.append(os.path.join(dirpath, d))
         except PermissionError:
             log_callback(
@@ -513,7 +543,7 @@ def run_save_finder(game_directory, log_callback, success_callback, use_ludusavi
         path_lower = path.lower()
         folder_name = os.path.basename(path).lower()
 
-        if any(hp in folder_name for hp in high_priority_keywords):
+        if any(_keyword_matches_name(hp, folder_name) for hp in high_priority_keywords):
             score += 50
         if any(
             s_term in path_lower for s_term in ["save", "savedgames", "saves", "remote"]

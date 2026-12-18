@@ -45,6 +45,7 @@ from save_finder.ludusavi import (
     normalize_game_title,
     parse_ludusavi_yaml,
 )
+from save_finder.scanner import _keyword_matches_name
 from save_finder.storage_drive import (
     DriveAuthRequiredError,
     DriveOfflineError,
@@ -591,6 +592,18 @@ class TestSaveFinderCore(unittest.TestCase):
 
         running = list_running_user_apps()
         self.assertIsInstance(running, list)
+
+    def test_short_keyword_matching_avoids_false_positives(self):
+        # 2-letter Unreal codename 'ds' must NOT match 'theouterworlds2', 'feedsessions', or 'worlds'
+        self.assertFalse(_keyword_matches_name("ds", "theouterworlds2"))
+        self.assertFalse(_keyword_matches_name("ds", "feedsessions"))
+        self.assertFalse(_keyword_matches_name("ds", "worlds"))
+        self.assertTrue(_keyword_matches_name("ds", "ds"))
+        # 3-letter keyword requires word boundaries
+        self.assertFalse(_keyword_matches_name("pgr", "upgrades"))
+        self.assertTrue(_keyword_matches_name("pgr", "pgr_save"))
+        # 4+ letter keyword allows normal substring matching
+        self.assertTrue(_keyword_matches_name("cinderia", "cinderia_backup"))
 
 
 if __name__ == "__main__":

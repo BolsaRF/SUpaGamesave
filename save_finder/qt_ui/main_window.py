@@ -3279,13 +3279,19 @@ class SaveFinderWindow(QMainWindow):
         self.path_entry.setText(os.path.normpath(game_root))
         self._show_results_for_paths(paths)
 
-        # Match by existing tracked save path first, then by version-agnostic profile name
-        matched_by_save = _match_profile_by_save_paths(paths, self._auto_backup_targets)
+        # Match by existing tracked save path first (only trust the primary external
+        # save hit so a stray lower-ranked heuristic result can never hijack another
+        # game's profile), then by version-agnostic profile name.
+        norm_root = os.path.normcase(os.path.abspath(game_root))
+        primary_external = [
+            p for p in paths
+            if p and not os.path.normcase(os.path.abspath(p)).startswith(norm_root + os.sep)
+        ][:1]
+        matched_by_save = _match_profile_by_save_paths(primary_external, self._auto_backup_targets)
         target_profile = matched_by_save or self._match_existing_profile_name(game_name)
         is_existing_profile = bool(matched_by_save) or (target_profile in self._known_profile_names)
 
         # Auto-bind (or update for a newer game version) the detected executable
-        norm_root = os.path.normcase(os.path.abspath(game_root))
         detected_exe = self._game_tracker.last_exe_by_root.get(norm_root) or find_best_game_exe(game_root)
         if detected_exe:
             self._sync_exe_launcher_if_needed(target_profile, detected_exe)
