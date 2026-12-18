@@ -1,10 +1,12 @@
 """Per-profile game executable / Steam URI launcher storage and execution."""
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import re
 import subprocess
+import sys
 import webbrowser
 
 from .app_config import get_app_dir
@@ -156,6 +158,24 @@ def find_best_game_exe(game_directory: str, max_depth: int = 3) -> str | None:
     return os.path.normpath(candidates[0][2])
 
 
+def _clean_launch_env() -> dict[str, str]:
+    """Return an environment stripped of PyInstaller/Qt variables that can crash launched games."""
+    env = dict(os.environ)
+    meipass = getattr(sys, "_MEIPASS", None)
+    for k in list(env.keys()):
+        ku = k.upper()
+        if ku in ("_MEIPASS", "_MEIPASS2", "PYTHONHOME", "PYTHONPATH") or ku.startswith(("QT_", "PYSIDE")):
+            env.pop(k, None)
+    if meipass and "PATH" in env:
+        norm_mei = os.path.normcase(os.path.abspath(meipass))
+        parts = [
+            p for p in env["PATH"].split(os.pathsep)
+            if p and os.path.normcase(os.path.abspath(p)) != norm_mei
+        ]
+        env["PATH"] = os.pathsep.join(parts)
+    return env
+
+
 def launch_game_entry(entry: dict) -> None:
     """Launch a game from a saved launcher dict (detached from SaveFinder)."""
     if not isinstance(entry, dict) or not entry.get("target"):
@@ -175,10 +195,20 @@ def launch_game_entry(entry: dict) -> None:
         raise FileNotFoundError(f"Game executable not found: {target}")
 
     cwd = os.path.dirname(target) or None
-    creationflags = 0
     if os.name == "nt":
-        creationflags = (
-            getattr(subprocess, "DETACHED_PROCESS", 0)
-            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        # Use Windows ShellExecuteW — the exact same API Windows Explorer uses on double-click.
+        # Avoids DETACHED_PROCESS & inherited PyInstaller/Qt env vars that crash Unity/Unreal games.
+        rc = ctypes.windll.shell32.ShellExecuteW(None, "open", target, None, cwd, 1)
+        if rc > 32:
+            return
+        # Fallback if ShellExecuteW fails for any reason
+        subprocess.Popen(
+            [target],
+            cwd=cwd,
+            env=_clean_launch_env(),
+            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+            close_fds=True,
         )
-    subprocess.Popen([target], cwd=cwd, creationflags=creationflags, close_fds=True)
+        return
+
+    subprocess.Popen([target], cwd=cwd, env=_clean_launch_env(), close_fds=True)
