@@ -63,6 +63,7 @@ if __package__ is None or __package__ == "":
 from save_finder import __version__
 from save_finder.app_config import (
     APP_SETTINGS_AUTO_BACKUP,
+    APP_SETTINGS_AUTO_BACKUP_COOLDOWN,
     APP_SETTINGS_CLEAN_RESTORE,
     APP_SETTINGS_CLOSE_TO_TRAY,
     APP_SETTINGS_FILE,
@@ -236,6 +237,29 @@ def _match_profile_name_smart(candidate_name: str, known_profile_names: list[str
             if normalize_game_match_key(existing) == version_target:
                 return existing
     return candidate_name
+
+
+def should_flush_dirty_path(
+    now: float,
+    last_dirty_ts: float,
+    last_backup_ts: float,
+    debounce_s: float = 10.0,
+    cooldown_mode: str = "300",
+    force_exit: bool = False,
+) -> bool:
+    """Decide whether a modified save folder should upload now or wait for cooldown/exit."""
+    if force_exit:
+        return True
+    if now - last_dirty_ts < debounce_s:
+        return False
+    mode = str(cooldown_mode or "300").strip().lower()
+    if mode == "exit":
+        return False
+    try:
+        cooldown_s = max(float(debounce_s), float(mode))
+    except Exception:
+        cooldown_s = max(float(debounce_s), 300.0)
+    return last_backup_ts <= 0.0 or (now - last_backup_ts >= cooldown_s)
 
 
 class _SaveDirEventHandler(FileSystemEventHandler):
@@ -507,6 +531,10 @@ class SaveFinderWindow(QMainWindow):
         self.ludusavi_enabled: bool = load_setting(self._settings_path, APP_SETTINGS_LUDUSAVI_ENABLED, "1") == "1"
         self.tray_notifications_enabled: bool = load_setting(self._settings_path, APP_SETTINGS_TRAY_NOTIFICATIONS, "1") == "1"
         self.close_to_tray: bool = load_setting(self._settings_path, APP_SETTINGS_CLOSE_TO_TRAY, "1") == "1"
+        saved_cd = (load_setting(self._settings_path, APP_SETTINGS_AUTO_BACKUP_COOLDOWN, "300") or "300").strip().lower()
+        self.auto_backup_cooldown: str = (
+            saved_cd if saved_cd in ("10", "60", "120", "300", "600", "exit") else "300"
+        )
         saved_detect = (load_setting(self._settings_path, APP_SETTINGS_GAME_DETECT_MODE, "notify") or "notify").lower()
         self.game_detect_mode: str = saved_detect if saved_detect in ("off", "notify", "auto") else "notify"
         try:
@@ -525,6 +553,7 @@ class SaveFinderWindow(QMainWindow):
         self._watch_observer = None
         self._watched_paths: dict[str, object] = {}
         self._dirty_paths: dict[str, float] = {}
+        self._last_auto_backup_ts: dict[str, float] = {}
         self._dirty_lock = threading.Lock()
         self._auto_backup_debounce_s = 10.0
 
@@ -547,6 +576,7 @@ class SaveFinderWindow(QMainWindow):
         self._game_tracker = GameSessionTracker(
             on_game_exited=self._on_detected_game_exited,
             on_known_game_launched=self._on_known_game_launched,
+            on_known_game_exited=self._on_known_game_exited,
         )
         self._game_detect_timer = QTimer(self)
         self._game_detect_timer.timeout.connect(self._poll_launched_games)
@@ -1170,6 +1200,7 @@ class SaveFinderWindow(QMainWindow):
         tray_notifications: bool = True,
         game_detect_mode: str = "notify",
         close_to_tray: bool = True,
+        auto_backup_cooldown: str = "300",
     ):
         backend_changed = storage_backend.lower() != self.storage_backend
         new_local = localfs_backups_root(local_root or None, script_dir=get_app_dir())
@@ -1203,6 +1234,11 @@ class SaveFinderWindow(QMainWindow):
 
         self.close_to_tray = bool(close_to_tray)
         save_setting(self._settings_path, APP_SETTINGS_CLOSE_TO_TRAY, "1" if self.close_to_tray else "0")
+
+        cd_val = str(auto_backup_cooldown or "300").strip().lower()
+        if cd_val in ("10", "60", "120", "300", "600", "exit"):
+            self.auto_backup_cooldown = cd_val
+            save_setting(self._settings_path, APP_SETTINGS_AUTO_BACKUP_COOLDOWN, self.auto_backup_cooldown)
 
         if game_detect_mode in ("off", "notify", "auto"):
             self.game_detect_mode = game_detect_mode
@@ -3156,7 +3192,15 @@ class SaveFinderWindow(QMainWindow):
             ready: list[str] = []
             with self._dirty_lock:
                 for path, last_ts in list(self._dirty_paths.items()):
-                    if now - last_ts >= self._auto_backup_debounce_s:
+                    norm_path = os.path.normcase(os.path.abspath(path))
+                    last_backup_ts = self._last_auto_backup_ts.get(norm_path, 0.0)
+                    if should_flush_dirty_path(
+                        now,
+                        last_ts,
+                        last_backup_ts,
+                        debounce_s=self._auto_backup_debounce_s,
+                        cooldown_mode=self.auto_backup_cooldown,
+                    ):
                         del self._dirty_paths[path]
                         ready.append(path)
 
@@ -3169,6 +3213,22 @@ class SaveFinderWindow(QMainWindow):
                     continue
                 self._auto_backup_in_progress.add(path)
                 threading.Thread(target=self._check_and_backup_path, args=(path,), daemon=True).start()
+
+    def _flush_dirty_paths_for_profile(self, profile_name: str):
+        """Immediately upload any pending save changes for profile_name (e.g. right after game exit)."""
+        if not self._auto_backup_enabled or not profile_name:
+            return
+        ready: list[str] = []
+        with self._dirty_lock:
+            for path in list(self._dirty_paths.keys()):
+                if self._auto_backup_targets.get(path) == profile_name:
+                    del self._dirty_paths[path]
+                    ready.append(path)
+        for path in ready:
+            if not os.path.isdir(path) or path in self._auto_backup_in_progress:
+                continue
+            self._auto_backup_in_progress.add(path)
+            threading.Thread(target=self._check_and_backup_path, args=(path,), daemon=True).start()
 
     def _check_and_backup_path(self, path: str):
         try:
@@ -3189,7 +3249,9 @@ class SaveFinderWindow(QMainWindow):
             self.emit_log("INFO", f"[AUTO-BACKUP] Change detected in '{path}' (profile: {profile_name})...\n")
             ok = self._backup_worker(path, profile_name, self._detected_save_root_name(path), interactive=False)
             if ok:
-                self._auto_backup_state[path] = {"latest_mtime": time.time(), "hash": current_hash}
+                now_ts = time.time()
+                self._auto_backup_state[path] = {"latest_mtime": now_ts, "hash": current_hash}
+                self._last_auto_backup_ts[norm_path] = now_ts
                 self._sig_tray_notify.emit("SaveFinder Auto-Backup", f"Backed up {profile_name}")
             else:
                 # Back off 60s when offline so we don't spin every 10s
@@ -3206,7 +3268,7 @@ class SaveFinderWindow(QMainWindow):
     # =========================================================================
 
     def _poll_launched_games(self):
-        if self.game_detect_mode == "off":
+        if self.game_detect_mode == "off" and not self._auto_backup_enabled:
             return
         known_map: dict[str, str] = {}
         for n in self._known_profile_names:
@@ -3220,6 +3282,13 @@ class SaveFinderWindow(QMainWindow):
             self._game_tracker.poll(known_map)
         except Exception:
             pass
+
+    def _on_known_game_exited(self, profile_name: str, game_root: str):
+        """Flush any cooldown-deferred auto-backup immediately once a tracked game closes."""
+        if not self._auto_backup_enabled:
+            return
+        # Short 2s delay so the game finishes flushing its final autosave to disk
+        QTimer.singleShot(2000, lambda p=profile_name: self._flush_dirty_paths_for_profile(p))
 
     def _on_known_game_launched(self, profile_name: str, game_root: str, exe_path: str):
         """Called when a launched game (possibly an updated folder) matches an existing profile."""

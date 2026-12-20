@@ -114,6 +114,33 @@ class SettingsDialog(QDialog):
         row_ret.addWidget(ret_hint, 1)
         b_lay.addLayout(row_ret)
 
+        row_cd = QHBoxLayout()
+        lbl_cd = QLabel("Auto-backup cooldown:")
+        lbl_cd.setFixedWidth(135)
+        self.cooldown_combo = QComboBox()
+        self._cooldown_options = [
+            ("10 sec (Instant)", "10"),
+            ("1 minute", "60"),
+            ("2 minutes", "120"),
+            ("5 minutes (Recommended)", "300"),
+            ("10 minutes", "600"),
+            ("On game exit only", "exit"),
+        ]
+        for label, _val in self._cooldown_options:
+            self.cooldown_combo.addItem(label)
+        cur_cd_idx = next(
+            (i for i, (_l, v) in enumerate(self._cooldown_options) if v == str(parent.auto_backup_cooldown)),
+            3,
+        )
+        self.cooldown_combo.setCurrentIndex(cur_cd_idx)
+        cd_hint = QLabel("Flushes immediately when you close the game.")
+        cd_hint.setObjectName("MutedLabel")
+        row_cd.addWidget(lbl_cd)
+        row_cd.addWidget(self.cooldown_combo)
+        row_cd.addSpacing(8)
+        row_cd.addWidget(cd_hint, 1)
+        b_lay.addLayout(row_cd)
+
         self.clean_restore_cb = QCheckBox("Clean target folder before restoring (removes extra files not in backup)")
         self.clean_restore_cb.setChecked(bool(parent.clean_restore_enabled))
         b_lay.addWidget(self.clean_restore_cb)
@@ -282,6 +309,7 @@ class SettingsDialog(QDialog):
 
     def _on_save(self):
         detect_mode = self._detect_mode_map[self.game_detect_combo.currentIndex()][1]
+        cooldown_mode = self._cooldown_options[self.cooldown_combo.currentIndex()][1]
         self.app.apply_settings(
             storage_backend=self.backend_combo.currentText(),
             local_root=self.local_root_edit.text().strip(),
@@ -293,5 +321,6 @@ class SettingsDialog(QDialog):
             tray_notifications=self.tray_notify_cb.isChecked(),
             game_detect_mode=detect_mode,
             close_to_tray=self.close_to_tray_cb.isChecked(),
+            auto_backup_cooldown=cooldown_mode,
         )
         self.accept()

@@ -527,14 +527,17 @@ def mark_game_seen(game_root: str):
 class GameSessionTracker:
     """Polls foreground window lightly and fires a callback when an untracked game exits."""
 
-    def __init__(self, on_game_exited, on_known_game_launched=None):
+    def __init__(self, on_game_exited, on_known_game_launched=None, on_known_game_exited=None):
         self._on_game_exited = on_game_exited
         self._on_known_game_launched = on_known_game_launched
+        self._on_known_game_exited = on_known_game_exited
         self._steam_roots = get_steam_library_folders()
         # Track concurrent active game roots -> set of PIDs so a background launcher
         # or Unreal bootstrapper never blocks detecting the actual foreground game.
         self._active_sessions: dict[str, set[int]] = {}
         self._active_raw_roots: dict[str, str] = {}
+        self._active_known_sessions: dict[str, set[int]] = {}
+        self._active_known_profiles: dict[str, tuple[str, str]] = {}
         self._seen_roots: set[str] = load_seen_games()
         self.last_exe_by_root: dict[str, str] = {}
 
@@ -560,6 +563,22 @@ class GameSessionTracker:
                 if exited_root:
                     self.mark_seen(exited_root)
                     self._on_game_exited(exited_root)
+
+        # 1b. Check tracked known-game sessions so pending auto-backups flush immediately on exit
+        for norm_root in list(self._active_known_sessions.keys()):
+            pids = self._active_known_sessions.get(norm_root) or set()
+            alive = {p for p in pids if is_pid_running(p)}
+            if alive:
+                self._active_known_sessions[norm_root] = alive
+            else:
+                self._active_known_sessions.pop(norm_root, None)
+                info = self._active_known_profiles.pop(norm_root, None)
+                if info and self._on_known_game_exited is not None:
+                    prof_name, raw_root = info
+                    try:
+                        self._on_known_game_exited(prof_name, raw_root)
+                    except Exception:
+                        pass
 
         # 2. Always inspect the current foreground window (even if another session is open)
         pid, exe_path, is_fs = get_foreground_process_info()
@@ -587,6 +606,8 @@ class GameSessionTracker:
         if matched_profile:
             if not self.is_seen(game_root):
                 self.mark_seen(game_root)
+            self._active_known_sessions.setdefault(norm_root, set()).add(pid)
+            self._active_known_profiles[norm_root] = (matched_profile, game_root)
             prev_exe = self.last_exe_by_root.get(norm_root)
             norm_exe = os.path.normcase(os.path.abspath(exe_path))
             if prev_exe is None or os.path.normcase(os.path.abspath(prev_exe)) != norm_exe:

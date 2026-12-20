@@ -33,6 +33,7 @@ from save_finder.qt_ui.main_window import (
     _format_backup_label as format_backup_label,
     _match_profile_by_save_paths,
     _match_profile_name_smart,
+    should_flush_dirty_path,
 )
 from save_finder.updater import is_newer_version, parse_release_payload, parse_version
 from save_finder.hashing import (
@@ -604,6 +605,18 @@ class TestSaveFinderCore(unittest.TestCase):
         self.assertTrue(_keyword_matches_name("pgr", "pgr_save"))
         # 4+ letter keyword allows normal substring matching
         self.assertTrue(_keyword_matches_name("cinderia", "cinderia_backup"))
+
+    def test_auto_backup_cooldown_logic(self):
+        # Respects initial 10s debounce even before first upload
+        self.assertFalse(should_flush_dirty_path(now=105, last_dirty_ts=100, last_backup_ts=0, debounce_s=10, cooldown_mode="300"))
+        self.assertTrue(should_flush_dirty_path(now=115, last_dirty_ts=100, last_backup_ts=0, debounce_s=10, cooldown_mode="300"))
+        # Blocks rapid 30s re-uploads during 5-minute cooldown
+        self.assertFalse(should_flush_dirty_path(now=145, last_dirty_ts=130, last_backup_ts=115, debounce_s=10, cooldown_mode="300"))
+        # Allows upload once 5-minute cooldown elapses
+        self.assertTrue(should_flush_dirty_path(now=420, last_dirty_ts=400, last_backup_ts=115, debounce_s=10, cooldown_mode="300"))
+        # 'exit' mode waits until force_exit=True
+        self.assertFalse(should_flush_dirty_path(now=9999, last_dirty_ts=100, last_backup_ts=0, debounce_s=10, cooldown_mode="exit"))
+        self.assertTrue(should_flush_dirty_path(now=102, last_dirty_ts=100, last_backup_ts=100, debounce_s=10, cooldown_mode="exit", force_exit=True))
 
 
 if __name__ == "__main__":
