@@ -318,6 +318,68 @@ def drive_delete_profile_folder(service, app_folder_id: str, profile_name: str, 
     return True
 
 
+def drive_rename_profile_folder(service, app_folder_id: str, old_name: str, new_name: str, log_callback=None) -> bool:
+    """Rename an existing profile folder in Drive (case-insensitive lookup)."""
+    target = str(old_name or "").strip().lower()
+    clean_new = str(new_name or "").strip()
+    if not target or not clean_new:
+        return False
+    profiles = drive_list_profiles(service, app_folder_id, log_callback=log_callback, limit=None)
+    matched = [p for p in profiles if str(p.get("name", "")).strip().lower() == target]
+    if not matched:
+        return False
+    fid = str(matched[0].get("id", ""))
+    service.files().update(fileId=fid, body={"name": clean_new}).execute()
+    if log_callback:
+        log_callback(f"[DRIVE] Renamed profile '{old_name}' -> '{clean_new}'\n")
+    return True
+
+
+def drive_upsert_json_file(service, app_folder_id: str, filename: str, payload_bytes: bytes, log_callback=None) -> str:
+    """Create or update a small JSON metadata file directly inside SaveFinderBackups."""
+    from googleapiclient.http import MediaInMemoryUpload
+
+    safe_name = _escape_drive_query_value(filename)
+    q = f"'{app_folder_id}' in parents and trashed = false and name = '{safe_name}'"
+    resp = service.files().list(q=q, spaces="drive", fields="files(id, name)", pageSize=5).execute()
+    existing = resp.get("files") or []
+    media = MediaInMemoryUpload(payload_bytes, mimetype="application/json", resumable=False)
+    if existing:
+        fid = str(existing[0]["id"])
+        service.files().update(fileId=fid, media_body=media).execute()
+        if log_callback:
+            log_callback(f"[DRIVE] Updated metadata '{filename}'\n")
+        return fid
+    created = service.files().create(
+        body={"name": filename, "parents": [app_folder_id], "mimeType": "application/json"},
+        media_body=media,
+        fields="id",
+    ).execute()
+    if log_callback:
+        log_callback(f"[DRIVE] Uploaded metadata '{filename}'\n")
+    return str(created.get("id", ""))
+
+
+def drive_download_json_bytes(service, app_folder_id: str, filename: str) -> bytes | None:
+    """Download a JSON metadata file from SaveFinderBackups if it exists."""
+    import io
+
+    safe_name = _escape_drive_query_value(filename)
+    q = f"'{app_folder_id}' in parents and trashed = false and name = '{safe_name}'"
+    resp = service.files().list(q=q, spaces="drive", fields="files(id, name)", pageSize=5).execute()
+    existing = resp.get("files") or []
+    if not existing:
+        return None
+    fid = str(existing[0]["id"])
+    request = service.files().get_media(fileId=fid)
+    buf = io.BytesIO()
+    downloader = MediaIoBaseDownload(buf, request)
+    done = False
+    while not done:
+        _status, done = downloader.next_chunk()
+    return buf.getvalue()
+
+
 def drive_list_profile_backups(service, profile_folder_id: str, save_root: str | None = None, location_id: str | None = None, log_callback=None, limit: int | None = 200):
     q = (
         f"'{profile_folder_id}' in parents and trashed = false and mimeType = '{GOOGLE_DRIVE_ZIP_MIME}'"
@@ -449,11 +511,13 @@ def drive_cleanup_old_backups(
     keep_file_id: str | None = None,
     location_id: str | None = None,
     keep_count: int = 5,
+    pinned_names: set[str] | None = None,
     log_callback=None,
 ):
     if not save_root:
         return
     keep_count = max(1, int(keep_count or 1))
+    pinned = set(pinned_names or ())
 
     try:
         # Paginated listing so backups beyond a single page are still cleaned up.
@@ -470,14 +534,21 @@ def drive_cleanup_old_backups(
         if keep_file_id:
             keep_ids.add(str(keep_file_id))
 
+        # Pinned/locked backups are always kept and don't consume the rolling retention count.
+        pinned_ids: set[str] = set()
+        for b in backups:
+            if str(b.get("name", "")) in pinned and b.get("id"):
+                pinned_ids.add(str(b.get("id")))
+
         for b in backups:
             if len(keep_ids) >= keep_count:
                 break
             bid = str(b.get("id", ""))
-            if bid:
+            if bid and bid not in pinned_ids:
                 keep_ids.add(bid)
 
-        to_remove = [b for b in backups if str(b.get("id", "")) and str(b.get("id", "")) not in keep_ids]
+        all_keep = keep_ids | pinned_ids
+        to_remove = [b for b in backups if str(b.get("id", "")) and str(b.get("id", "")) not in all_keep]
         if log_callback:
             log_callback(
                 f"[DRIVE] Cleanup: {len(backups)} backup(s) found for '{save_root}', "

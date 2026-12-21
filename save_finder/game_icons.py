@@ -249,6 +249,124 @@ def build_steam_store_uri(profile_name: str, app_id: str | None = None) -> str:
     return f"steam://openurl/{search_url}"
 
 
+def rename_profile_icon(old_name: str, new_name: str):
+    """Move a cached icon & Steam AppID entry when a profile is renamed."""
+    old_k = _norm_key(old_name)
+    new_k = _norm_key(new_name)
+    if not old_k or not new_k or old_k == new_k:
+        return
+    index = _load_index()
+    if old_k in index:
+        index[new_k] = index.pop(old_k)
+        _save_index(index)
+
+
+def _strip_steam_news_markup(text: str, max_len: int = 260) -> str:
+    """Convert Steam BBCode/HTML news bodies into short plain text."""
+    s = str(text or "")
+    # Remove BBCode tags like [img]...[/img], [url=...], [h1], etc.
+    s = re.sub(r"\[img\].*?\[/img\]", "", s, flags=re.IGNORECASE | re.DOTALL)
+    s = re.sub(r"\[/?[a-z0-9_]+(?:=[^\]]*)?\]", "", s, flags=re.IGNORECASE)
+    # Remove HTML tags
+    s = re.sub(r"<[^>]+>", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if len(s) > max_len:
+        s = s[: max_len - 1].rstrip() + "…"
+    return s
+
+
+def fetch_steam_news(app_id: str, count: int = 6, timeout: int = 6) -> list[dict]:
+    """Fetch recent news / patch notes for a Steam AppID via Steam's free public API."""
+    clean_id = str(app_id or "").strip()
+    if not clean_id.isdigit():
+        return []
+    url = (
+        "https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/?"
+        + urllib.parse.urlencode({"appid": clean_id, "count": int(count), "maxlength": 400, "format": "json"})
+    )
+    req = urllib.request.Request(url, headers={"User-Agent": "SaveFinder/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    raw_items = (data.get("appnews") or {}).get("newsitems") or []
+    out: list[dict] = []
+    for it in raw_items:
+        out.append(
+            {
+                "title": str(it.get("title") or "").strip(),
+                "url": str(it.get("url") or "").strip(),
+                "date": int(it.get("date") or 0),
+                "feedlabel": str(it.get("feedlabel") or "").strip(),
+                "summary": _strip_steam_news_markup(it.get("contents") or ""),
+            }
+        )
+    return out
+
+
+def export_custom_covers_bundle() -> dict:
+    """Return base64-encoded custom cover images for optional cross-PC metadata sync."""
+    import base64
+
+    index = _load_index()
+    covers: dict[str, dict] = {}
+    for key, entry in index.items():
+        if not isinstance(entry, dict) or not entry.get("custom"):
+            continue
+        fname = entry.get("file")
+        if not fname:
+            continue
+        full = os.path.join(_cache_dir(), fname)
+        if not os.path.isfile(full):
+            continue
+        try:
+            # Keep synced metadata light (skip giant files > 512 KB)
+            if os.path.getsize(full) > 512 * 1024:
+                continue
+            with open(full, "rb") as fh:
+                b64 = base64.b64encode(fh.read()).decode("ascii")
+            ext = os.path.splitext(fname)[1].lower() or ".png"
+            covers[key] = {"ext": ext, "data": b64, "appid": entry.get("appid")}
+        except Exception:
+            continue
+    return covers
+
+
+def import_custom_covers_bundle(covers: dict):
+    """Restore missing custom covers from a synced metadata bundle (never overwrites local custom)."""
+    import base64
+
+    if not isinstance(covers, dict) or not covers:
+        return
+    index = _load_index()
+    changed = False
+    os.makedirs(_cache_dir(), exist_ok=True)
+    for key, item in covers.items():
+        if not isinstance(item, dict) or not item.get("data"):
+            continue
+        existing = index.get(key)
+        if isinstance(existing, dict) and existing.get("custom"):
+            fname = existing.get("file")
+            if fname and os.path.isfile(os.path.join(_cache_dir(), fname)):
+                continue
+        ext = str(item.get("ext") or ".png").lower()
+        if ext not in (".png", ".jpg", ".jpeg", ".webp", ".bmp"):
+            ext = ".png"
+        try:
+            raw = base64.b64decode(item["data"])
+            fname = f"custom_{key}{ext}"
+            dest = os.path.join(_cache_dir(), fname)
+            with open(dest, "wb") as fh:
+                fh.write(raw)
+            rec = {"custom": True, "quality": "custom", "file": fname, "ts": time.time()}
+            if item.get("appid"):
+                rec["appid"] = str(item["appid"])
+            index[key] = rec
+            changed = True
+        except Exception:
+            continue
+    if changed:
+        _save_index(index)
+
+
 def search_steam_covers(query: str, timeout: int = 6, max_results: int = 8) -> list[dict]:
     """Search Steam Store and return candidate games with header image URLs."""
     q = (query or "").strip()

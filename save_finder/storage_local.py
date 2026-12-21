@@ -134,11 +134,13 @@ def cleanup_old_backups(
     keep_path: str | None = None,
     location_id: str | None = None,
     keep_count: int = 5,
+    pinned_names: set[str] | None = None,
     log_callback=None,
 ):
     if not save_root:
         return
     keep_count = max(1, int(keep_count or 1))
+    pinned = set(pinned_names or ())
     try:
         # Cleanup needs to see every backup for this save_root, not just the
         # UI-display-sized page, or backups beyond the limit could never be
@@ -148,16 +150,24 @@ def cleanup_old_backups(
         if keep_path:
             keep_ids.add(os.path.normcase(os.path.abspath(str(keep_path))))
 
+        pinned_ids: set[str] = set()
+        for b in backups:
+            if str(b.get("name", "")) in pinned and b.get("id"):
+                pinned_ids.add(os.path.normcase(os.path.abspath(str(b.get("id")))))
+
         for b in backups:
             if len(keep_ids) >= keep_count:
                 break
             bid = str(b.get("id", ""))
             if bid:
-                keep_ids.add(os.path.normcase(os.path.abspath(bid)))
+                norm_id = os.path.normcase(os.path.abspath(bid))
+                if norm_id not in pinned_ids:
+                    keep_ids.add(norm_id)
 
+        all_keep = keep_ids | pinned_ids
         to_remove = [
             b for b in backups
-            if str(b.get("id", "")) and os.path.normcase(os.path.abspath(str(b.get("id", "")))) not in keep_ids
+            if str(b.get("id", "")) and os.path.normcase(os.path.abspath(str(b.get("id", "")))) not in all_keep
         ]
         if log_callback:
             log_callback(

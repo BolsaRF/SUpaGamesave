@@ -100,7 +100,8 @@ def get_steam_library_folders() -> list[str]:
     vdf_path = os.path.join(steam_path, "steamapps", "libraryfolders.vdf")
     if os.path.isfile(vdf_path):
         try:
-            text = open(vdf_path, "r", encoding="utf-8", errors="replace").read()
+            with open(vdf_path, "r", encoding="utf-8", errors="replace") as vf:
+                text = vf.read()
             for match in re.finditer(r'"path"\s+"([^"]+)"', text):
                 lib = match.group(1).replace("\\\\", "\\")
                 common = os.path.join(lib, "steamapps", "common")
@@ -538,6 +539,7 @@ class GameSessionTracker:
         self._active_raw_roots: dict[str, str] = {}
         self._active_known_sessions: dict[str, set[int]] = {}
         self._active_known_profiles: dict[str, tuple[str, str]] = {}
+        self._active_known_started_at: dict[str, float] = {}
         self._seen_roots: set[str] = load_seen_games()
         self.last_exe_by_root: dict[str, str] = {}
 
@@ -573,10 +575,17 @@ class GameSessionTracker:
             else:
                 self._active_known_sessions.pop(norm_root, None)
                 info = self._active_known_profiles.pop(norm_root, None)
+                started_at = self._active_known_started_at.pop(norm_root, 0.0)
                 if info and self._on_known_game_exited is not None:
                     prof_name, raw_root = info
+                    elapsed = max(0.0, time.time() - started_at) if started_at > 0 else 0.0
                     try:
-                        self._on_known_game_exited(prof_name, raw_root)
+                        self._on_known_game_exited(prof_name, raw_root, elapsed)
+                    except TypeError:
+                        try:
+                            self._on_known_game_exited(prof_name, raw_root)
+                        except Exception:
+                            pass
                     except Exception:
                         pass
 
@@ -608,6 +617,7 @@ class GameSessionTracker:
                 self.mark_seen(game_root)
             self._active_known_sessions.setdefault(norm_root, set()).add(pid)
             self._active_known_profiles[norm_root] = (matched_profile, game_root)
+            self._active_known_started_at.setdefault(norm_root, time.time())
             prev_exe = self.last_exe_by_root.get(norm_root)
             norm_exe = os.path.normcase(os.path.abspath(exe_path))
             if prev_exe is None or os.path.normcase(os.path.abspath(prev_exe)) != norm_exe:

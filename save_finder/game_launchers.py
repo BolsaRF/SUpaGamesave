@@ -111,6 +111,17 @@ def clear_launcher(profile_name: str):
         _save_all(data)
 
 
+def rename_launcher(old_name: str, new_name: str):
+    old_k = _norm_key(old_name)
+    new_k = _norm_key(new_name)
+    if not old_k or not new_k or old_k == new_k:
+        return
+    data = _load_all()
+    if old_k in data:
+        data[new_k] = data.pop(old_k)
+        _save_all(data)
+
+
 def find_best_game_exe(game_directory: str, max_depth: int = 3) -> str | None:
     """Heuristically pick the main game executable inside game_directory."""
     if not game_directory or not os.path.isdir(game_directory):

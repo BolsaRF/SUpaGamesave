@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 
 from PySide6.QtCore import QByteArray, QRectF, QSize, Qt
-from PySide6.QtGui import QIcon, QPainter, QPainterPath, QPixmap
+from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 
 _CHECK_SVG_URL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "check.svg").replace("\\", "/")
@@ -129,6 +129,32 @@ _SVGS: dict[str, str] = {
       <line x1="3.1" y1="12.6" x2="7.2" y2="14.4"/>
     </svg>
     """,
+    "pin": """
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#c8cdd6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M12 17v5"/>
+      <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76z"/>
+    </svg>
+    """,
+    "pin_active": """
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#fbbf24" stroke="#fbbf24" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M12 17v5"/>
+      <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76z"/>
+    </svg>
+    """,
+    "edit": """
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#c8cdd6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/>
+      <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/>
+    </svg>
+    """,
+    "news": """
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#c8cdd6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4 22h16a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2H8a2 2 0 0 0-2 2v16a2 2 0 0 1-2 2zm0 0a2 2 0 0 1-2-2v-9c0-1.1.9-2 2-2h2"/>
+      <line x1="10" y1="6" x2="18" y2="6"/>
+      <line x1="10" y1="10" x2="18" y2="10"/>
+      <line x1="10" y1="14" x2="14" y2="14"/>
+    </svg>
+    """,
 }
 
 
@@ -170,6 +196,30 @@ def make_rounded_thumbnail_icon(image_path: str, width: int = 34, height: int = 
     path.addRoundedRect(QRectF(0, 0, width, height), radius, radius)
     painter.setClipPath(path)
     painter.drawPixmap(0, 0, cropped)
+    painter.end()
+    return QIcon(out)
+
+
+def apply_status_badge(base_icon: QIcon, width: int, height: int, badge_color: str | None) -> QIcon:
+    """Paint a crisp status dot in the top-right corner of a profile thumbnail."""
+    if not badge_color:
+        return base_icon
+    pm = base_icon.pixmap(width, height)
+    if pm.isNull():
+        return base_icon
+    out = QPixmap(width, height)
+    out.fill(Qt.transparent)
+    painter = QPainter(out)
+    painter.setRenderHint(QPainter.Antialiasing, True)
+    painter.drawPixmap(0, 0, pm)
+
+    d = max(7, min(13, int(height * 0.2)))
+    margin = 3 if height >= 40 else 1
+    cx = width - d - margin
+    cy = margin
+    painter.setBrush(QColor(badge_color))
+    painter.setPen(QPen(QColor("#181a1f"), 1.6))
+    painter.drawEllipse(cx, cy, d, d)
     painter.end()
     return QIcon(out)
 

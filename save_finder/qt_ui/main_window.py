@@ -71,6 +71,7 @@ from save_finder.app_config import (
     APP_SETTINGS_LOCAL_ROOT,
     APP_SETTINGS_LUDUSAVI_ENABLED,
     APP_SETTINGS_PANEL_SPLIT,
+    APP_SETTINGS_PROFILE_SORT,
     APP_SETTINGS_PROFILE_VIEW_MODE,
     APP_SETTINGS_RETENTION_COUNT,
     APP_SETTINGS_SELECTED_PROFILE,
@@ -96,10 +97,13 @@ from save_finder.hashing import (
 from save_finder.game_detector import GameSessionTracker, seed_initial_exclusions_if_needed
 from save_finder.game_icons import (
     build_steam_store_uri,
+    export_custom_covers_bundle,
     fetch_profile_icon,
     get_cached_icon_path,
     get_cached_steam_appid,
+    import_custom_covers_bundle,
     normalize_game_match_key,
+    rename_profile_icon,
     resolve_steam_appid,
     set_custom_profile_icon,
     strip_game_version_tags,
@@ -108,12 +112,34 @@ from save_finder.game_launchers import (
     find_best_game_exe,
     get_launcher,
     launch_game_entry,
+    rename_launcher,
     set_exe_launcher,
 )
 from save_finder.ludusavi import refresh_manifest_index
+from save_finder.profile_meta import (
+    format_last_played,
+    format_playtime,
+    get_backup_pin_note,
+    get_pinned_backup_names,
+    get_playtime_info,
+    is_backup_pinned,
+    load_meta,
+    merge_remote_meta,
+    pin_backup,
+    record_playtime,
+    rename_profile_meta,
+    unpin_backup,
+)
 from save_finder.qt_ui.cover_picker_dialog import CoverPickerDialog
+from save_finder.qt_ui.patch_notes_dialog import PatchNotesDialog
 from save_finder.qt_ui.settings_dialog import SettingsDialog
-from save_finder.qt_ui.theme import DARK_QSS, make_rounded_thumbnail_icon, render_svg_pixmap, svg_icon
+from save_finder.qt_ui.theme import (
+    DARK_QSS,
+    apply_status_badge,
+    make_rounded_thumbnail_icon,
+    render_svg_pixmap,
+    svg_icon,
+)
 from save_finder.scanner import run_save_finder
 from save_finder.storage_drive import (
     DriveAuthRequiredError,
@@ -122,6 +148,7 @@ from save_finder.storage_drive import (
     drive_cleanup_old_backups,
     drive_delete_profile_folder,
     drive_download_file,
+    drive_download_json_bytes,
     drive_get_app_property,
     drive_get_credentials,
     drive_get_or_create_app_folder,
@@ -130,8 +157,10 @@ from save_finder.storage_drive import (
     drive_has_sha_dedupe_match,
     drive_list_profile_backups,
     drive_list_profiles,
+    drive_rename_profile_folder,
     drive_restore_backup_zip,
     drive_upload_backup_zip,
+    drive_upsert_json_file,
 )
 from save_finder.storage_local import (
     cleanup_old_backups as localfs_cleanup_old_backups,
@@ -462,6 +491,7 @@ class SaveFinderWindow(QMainWindow):
     _sig_restart_app = Signal()
     _sig_prelaunch_check_done = Signal(str, dict, object)
     _sig_launch_game_now = Signal(str, dict)
+    _sig_refresh_badges = Signal()
 
     _GENERIC_SAVE_CONTAINER_NAMES = {
         "save", "saves", "savefile", "savefiles", "save data", "savedata",
@@ -496,6 +526,10 @@ class SaveFinderWindow(QMainWindow):
         saved_view_mode = load_setting(self._settings_path, APP_SETTINGS_PROFILE_VIEW_MODE, "Medium List")
         self.profile_view_mode: str = (
             saved_view_mode if saved_view_mode in self._PROFILE_VIEW_MODES else "Medium List"
+        )
+        saved_sort = load_setting(self._settings_path, APP_SETTINGS_PROFILE_SORT, "A-Z") or "A-Z"
+        self.profile_sort_mode: str = (
+            saved_sort if saved_sort in ("A-Z", "Recently Played", "Most Played") else "A-Z"
         )
         self._drive_connected = False
         self._drive_offline = False
@@ -615,6 +649,7 @@ class SaveFinderWindow(QMainWindow):
 
         QTimer.singleShot(300, lambda: self.refresh_profiles_ui(full_rescan=True, interactive=False))
         QTimer.singleShot(1500, self._refresh_auto_backup_targets_if_enabled)
+        QTimer.singleShot(4500, lambda: self.sync_library_metadata(silent=True))
         QTimer.singleShot(8000, lambda: self.check_for_updates_async(silent=True))
 
     # =========================================================================
@@ -655,6 +690,10 @@ class SaveFinderWindow(QMainWindow):
         act_backup_all.triggered.connect(self.backup_all_profiles)
         act_restore_all = QAction("Restore All Profiles...", self)
         act_restore_all.triggered.connect(self.restore_all_profiles)
+        act_import_zip = QAction("Import Save ZIP...", self)
+        act_import_zip.triggered.connect(lambda: self.import_save_zip_ui(self.selected_profile_name))
+        act_sync_meta = QAction("Sync Library Metadata", self)
+        act_sync_meta.triggered.connect(lambda: self.sync_library_metadata(silent=False))
         act_storage = QAction("View Storage Root", self)
         act_storage.triggered.connect(self.view_storage_root)
         act_manifest = QAction("Update Ludusavi Manifest", self)
@@ -662,6 +701,9 @@ class SaveFinderWindow(QMainWindow):
         tools_menu.addAction(act_refresh)
         tools_menu.addAction(act_backup_all)
         tools_menu.addAction(act_restore_all)
+        tools_menu.addSeparator()
+        tools_menu.addAction(act_import_zip)
+        tools_menu.addAction(act_sync_meta)
         tools_menu.addAction(act_storage)
         tools_menu.addSeparator()
         tools_menu.addAction(act_manifest)
@@ -897,14 +939,22 @@ class SaveFinderWindow(QMainWindow):
         self.profile_search_entry.addAction(svg_icon("search", 14), QLineEdit.LeadingPosition)
         self.profile_search_entry.textChanged.connect(self._render_filtered_profiles_list)
 
+        self.sort_mode_combo = QComboBox()
+        self.sort_mode_combo.addItems(["A-Z", "Recently Played", "Most Played"])
+        self.sort_mode_combo.setCurrentText(self.profile_sort_mode)
+        self.sort_mode_combo.setFixedWidth(128)
+        self.sort_mode_combo.setToolTip("Sort profiles")
+        self.sort_mode_combo.currentTextChanged.connect(self._on_profile_sort_changed)
+
         self.view_mode_combo = QComboBox()
         self.view_mode_combo.addItems(list(self._PROFILE_VIEW_MODES.keys()))
         self.view_mode_combo.setCurrentText(self.profile_view_mode)
-        self.view_mode_combo.setFixedWidth(122)
+        self.view_mode_combo.setFixedWidth(116)
         self.view_mode_combo.setToolTip("Profile view style")
         self.view_mode_combo.currentTextChanged.connect(self._on_profile_view_mode_changed)
 
         search_row.addWidget(self.profile_search_entry, 1)
+        search_row.addWidget(self.sort_mode_combo)
         search_row.addWidget(self.view_mode_combo)
         prof_lay.addLayout(search_row)
 
@@ -1004,6 +1054,7 @@ class SaveFinderWindow(QMainWindow):
         self._sig_restart_app.connect(self._restart_self)
         self._sig_prelaunch_check_done.connect(self._on_prelaunch_check_done)
         self._sig_launch_game_now.connect(self._execute_game_launch)
+        self._sig_refresh_badges.connect(self._render_filtered_profiles_list)
 
     # =========================================================================
     # LOGGING, PROGRESS & STATUS
@@ -1948,29 +1999,88 @@ class SaveFinderWindow(QMainWindow):
         if ic is None:
             return
         self._profile_icon_cache[(profile_name, w, h)] = ic
+        badge_color, _status = self._get_profile_sync_status(profile_name)
+        badged = apply_status_badge(ic, w, h, badge_color)
         for i in range(self.profiles_list.count()):
             item = self.profiles_list.item(i)
             if item is not None and item.data(Qt.UserRole) == profile_name:
-                item.setIcon(ic)
+                item.setIcon(badged)
+
+    def _on_profile_sort_changed(self, sort_mode: str):
+        if sort_mode not in ("A-Z", "Recently Played", "Most Played"):
+            return
+        self.profile_sort_mode = sort_mode
+        save_setting(self._settings_path, APP_SETTINGS_PROFILE_SORT, sort_mode)
+        self._render_filtered_profiles_list()
+
+    def _get_profile_sync_status(self, profile_name: str) -> tuple[str | None, str]:
+        """Return (hex_badge_color, human_status_text) for a profile card."""
+        if self._drive_offline and self.storage_backend == "drive":
+            return "#94a3b8", "Offline"
+        prof_paths = [p for p, pr in self._auto_backup_targets.items() if pr == profile_name]
+        missing_paths = self._missing_cloud_save_targets.get(profile_name) or []
+        for mp in missing_paths:
+            if os.path.normcase(os.path.abspath(mp)) in self._fresh_pc_protected_paths:
+                return "#f87171", "Protected (Auto-Backup paused)"
+        for pp in prof_paths:
+            if os.path.normcase(os.path.abspath(pp)) in self._fresh_pc_protected_paths:
+                return "#f87171", "Protected (Auto-Backup paused)"
+        with self._dirty_lock:
+            dirty_set = set(self._dirty_paths.keys())
+        if any(pp in dirty_set for pp in prof_paths):
+            return "#fbbf24", "Pending backup (waiting on cooldown)"
+        if prof_paths:
+            return "#4ade80", "Synced"
+        if missing_paths:
+            return "#60a5fa", "Cloud only (not on this PC yet)"
+        return None, ""
 
     def _render_filtered_profiles_list(self):
         query = self.profile_search_entry.text().strip().lower()
         is_grid = self._PROFILE_VIEW_MODES.get(self.profile_view_mode, {}).get("mode") == "icon"
+        w, h, _radius = self._current_icon_spec()
+        meta = load_meta()
         self.profiles_list.clear()
 
+        entries = list(self._all_profile_info)
+        if self.profile_sort_mode == "Recently Played":
+            entries.sort(
+                key=lambda pr: (-get_playtime_info(pr["name"], meta)["last_played"], pr["name"].lower())
+            )
+        elif self.profile_sort_mode == "Most Played":
+            entries.sort(
+                key=lambda pr: (-get_playtime_info(pr["name"], meta)["seconds"], pr["name"].lower())
+            )
+        else:
+            entries.sort(key=lambda pr: pr["name"].lower())
+
         missing_icons: list[str] = []
-        for pr in self._all_profile_info:
+        for pr in entries:
             name = pr["name"]
             if query and query not in name.lower():
                 continue
             count = pr.get("count", 0)
-            icon, needs_fetch = self._get_profile_icon(name)
+            base_icon, needs_fetch = self._get_profile_icon(name)
             if needs_fetch:
                 missing_icons.append(name)
+            badge_color, status_text = self._get_profile_sync_status(name)
+            icon = apply_status_badge(base_icon, w, h, badge_color)
             label_text = f"{name} ({count})" if is_grid else f" {name} ({count})"
             item = QListWidgetItem(icon, label_text)
             item.setData(Qt.UserRole, name)
-            item.setToolTip(f"{name} ({count} backup{'s' if count != 1 else ''})")
+
+            pt = get_playtime_info(name, meta)
+            tip_lines = [f"{name} ({count} backup{'s' if count != 1 else ''})"]
+            if status_text:
+                tip_lines.append(f"Status: {status_text}")
+            pt_str = format_playtime(pt["seconds"])
+            lp_str = format_last_played(pt["last_played"])
+            if pt_str:
+                tip_lines.append(f"Playtime: {pt_str}")
+            if lp_str:
+                tip_lines.append(f"Last played: {lp_str}")
+            item.setToolTip("\n".join(tip_lines))
+
             if is_grid:
                 item.setTextAlignment(Qt.AlignHCenter | Qt.AlignTop)
             self.profiles_list.addItem(item)
@@ -2024,9 +2134,14 @@ class SaveFinderWindow(QMainWindow):
         act_open_save = menu.addAction(svg_icon("folder", 14), "Open Save Folder")
         act_open_prof = menu.addAction(svg_icon("folder", 14), "Open Profile in Storage")
         act_steam = menu.addAction(svg_icon("steam", 14), "Open Steam Page")
+        act_news = menu.addAction(svg_icon("news", 14), "Check Patch Notes...")
+        menu.addSeparator()
+        act_export = menu.addAction(svg_icon("download", 14), "Export Latest Save ZIP...")
+        act_import = menu.addAction(svg_icon("backup", 14), "Import Save ZIP...")
         menu.addSeparator()
         act_icon = menu.addAction(svg_icon("settings", 14), "Change Cover...")
         act_set_exe = menu.addAction(svg_icon("folder", 14), "Set Game Executable...")
+        act_rename = menu.addAction(svg_icon("edit", 14), "Rename Profile...")
         menu.addSeparator()
         act_delete = menu.addAction(svg_icon("trash", 14), "Delete Profile")
 
@@ -2047,10 +2162,18 @@ class SaveFinderWindow(QMainWindow):
             self._open_selected_profile_folder()
         elif chosen == act_steam:
             self.open_steam_page(profile_name)
+        elif chosen == act_news:
+            PatchNotesDialog(profile_name, on_open_steam=self.open_steam_page, parent=self).exec()
+        elif chosen == act_export:
+            self._export_latest_backup_for_profile(profile_name)
+        elif chosen == act_import:
+            self.import_save_zip_ui(profile_name)
         elif chosen == act_icon:
             self._set_custom_icon_for_profile(profile_name)
         elif chosen == act_set_exe:
             self._set_game_executable_for_profile(profile_name)
+        elif chosen == act_rename:
+            self.rename_profile_ui(profile_name)
         elif chosen == act_delete:
             self.delete_selected_profile_ui()
 
@@ -2552,15 +2675,25 @@ class SaveFinderWindow(QMainWindow):
             self._render_empty_backups_label()
             return
 
+        meta = load_meta()
         for backup in backups:
             row = QWidget()
             rl = QHBoxLayout(row)
             rl.setContentsMargins(6, 3, 6, 3)
             rl.setSpacing(6)
 
-            lbl = QLabel(_format_backup_label(backup))
+            bname = str(backup.get("name", ""))
+            pinned = is_backup_pinned(bname, meta)
+            note = get_backup_pin_note(bname, meta) or ""
+            label_text = _format_backup_label(backup)
+            if pinned:
+                label_text = f"[PIN] {label_text}" + (f"  ·  {note}" if note else "")
+
+            lbl = QLabel(label_text)
+            if pinned:
+                lbl.setStyleSheet("color: #fbbf24;")
             lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-            lbl.setToolTip(str(backup.get("name", "")))
+            lbl.setToolTip(f"{bname}\nNote: {note}" if note else bname)
             rl.addWidget(lbl, 1)
 
             if self.storage_backend == "local":
@@ -2571,14 +2704,25 @@ class SaveFinderWindow(QMainWindow):
                 )
                 rl.addWidget(open_btn)
 
+            pin_btn = QPushButton("Unpin" if pinned else "Pin")
+            pin_btn.setObjectName("SmallBtn")
+            pin_btn.setIcon(svg_icon("pin_active" if pinned else "pin", 12))
+            pin_btn.setToolTip(
+                "Remove lock so retention can clean up this backup"
+                if pinned
+                else "Lock this backup so 'Keep last N' never deletes it"
+            )
+            pin_btn.clicked.connect(lambda _c=False, b=backup, p=pinned: self._toggle_pin_backup(b, p))
+
             del_btn = QPushButton("Delete")
             del_btn.setObjectName("SmallDangerBtn")
             del_btn.setIcon(svg_icon("trash", 12))
             del_btn.clicked.connect(lambda _c=False, b=backup: self._delete_backup_file(b))
 
-            dl_btn = QPushButton("Download")
+            dl_btn = QPushButton("Export")
             dl_btn.setObjectName("SmallBtn")
             dl_btn.setIcon(svg_icon("download", 12))
+            dl_btn.setToolTip("Export this backup ZIP to a folder on disk")
             dl_btn.clicked.connect(lambda _c=False, b=backup: self._download_backup_file(b))
 
             res_btn = QPushButton("Restore")
@@ -2586,12 +2730,216 @@ class SaveFinderWindow(QMainWindow):
             res_btn.setIcon(svg_icon("restore", 12))
             res_btn.clicked.connect(lambda _c=False, b=backup: self._restore_backup_to_folder(b))
 
+            rl.addWidget(pin_btn)
             rl.addWidget(del_btn)
             rl.addWidget(dl_btn)
             rl.addWidget(res_btn)
             self.backups_list_layout.addWidget(row)
 
         self.backups_list_layout.addStretch()
+
+    def _toggle_pin_backup(self, backup: dict, currently_pinned: bool):
+        bname = str(backup.get("name") or "")
+        if not bname:
+            return
+        if currently_pinned:
+            unpin_backup(bname)
+            self._append_log("INFO", f"[PIN] Unpinned backup: {bname}\n")
+        else:
+            note, ok = QInputDialog.getText(
+                self,
+                "Pin Backup",
+                "Optional note for this locked backup (e.g. 'Before final boss'):",
+            )
+            if not ok:
+                return
+            pin_backup(bname, note.strip())
+            self._append_log("SUCCESS", f"[PIN] Pinned backup (protected from retention cleanup): {bname}\n")
+        self.refresh_profiles_ui(full_rescan=False)
+        threading.Thread(target=lambda: self.sync_library_metadata(silent=True), daemon=True).start()
+
+    def _export_latest_backup_for_profile(self, profile_name: str):
+        info = next((p for p in self._all_profile_info if p["name"] == profile_name), None)
+        if not info or not info.get("backups"):
+            self._append_log("WARN", f"[EXPORT] No backups available for '{profile_name}'.\n")
+            return
+        newest = _pick_newest_by_modifiedTime(info["backups"])
+        if newest:
+            self._download_backup_file(newest)
+
+    def import_save_zip_ui(self, profile_name: str | None = None):
+        zip_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import SaveFinder Backup ZIP",
+            "",
+            "ZIP Archives (*.zip);;All Files (*.*)",
+        )
+        if not zip_path or not os.path.isfile(zip_path):
+            return
+        try:
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                manifest = json.loads(zf.read(GOOGLE_DRIVE_MANIFEST_NAME).decode("utf-8"))
+        except Exception as e:
+            self._append_log("ERROR", f"[IMPORT] Not a valid SaveFinder backup ZIP: {e}\n")
+            QMessageBox.warning(self, "Invalid Backup ZIP", f"Could not read SaveFinder manifest:\n{e}")
+            return
+
+        orig = manifest.get("original_save_path") or ""
+        hint_dir = normalize_save_path_for_current_user(str(orig)) if orig else ""
+        default_prof = (profile_name or self._derive_profile_name_from_path(hint_dir) or manifest.get("game_root") or "Imported").strip()
+        prof, ok = QInputDialog.getText(self, "Import Save ZIP", "Target profile name:", text=default_prof)
+        if not ok or not prof.strip():
+            return
+        prof = prof.strip()
+
+        target_dir = hint_dir
+        if not target_dir:
+            target_dir = QFileDialog.getExistingDirectory(self, "Choose Save Folder to Restore Into")
+        else:
+            box = QMessageBox(self)
+            box.setWindowTitle("Import Save ZIP")
+            box.setIcon(QMessageBox.Question)
+            box.setText(f"Import backup into '{prof}'?")
+            box.setInformativeText(f"Restore folder:\n{target_dir}")
+            btn_orig = box.addButton("Restore && Upload", QMessageBox.AcceptRole)
+            btn_pick = box.addButton("Choose Folder...", QMessageBox.ActionRole)
+            box.addButton("Cancel", QMessageBox.RejectRole)
+            box.setDefaultButton(btn_orig)
+            box.exec()
+            if box.clickedButton() == btn_pick:
+                target_dir = QFileDialog.getExistingDirectory(self, "Choose Save Folder to Restore Into", target_dir)
+            elif box.clickedButton() != btn_orig:
+                return
+        if not target_dir:
+            return
+
+        os.makedirs(target_dir, exist_ok=True)
+        abs_target = os.path.abspath(target_dir)
+        self._restore_in_progress.add(abs_target)
+
+        def _worker():
+            try:
+                from save_finder.zip_manifest import restore_zip_to_target
+
+                restore_zip_to_target(
+                    zip_path,
+                    target_dir,
+                    temp_dir=self._active_temp_dir(),
+                    clean_target=self.clean_restore_enabled,
+                )
+                sr = self._detected_save_root_name(target_dir)
+                self._backup_worker(target_dir, prof, sr, interactive=True)
+                self._clear_fresh_pc_guard(profile_name=prof, path=abs_target)
+                self._cached_profile_info = None
+                self._sig_trigger_profiles_refresh.emit(True, True)
+                self.emit_log("SUCCESS", f"[IMPORT] Imported '{os.path.basename(zip_path)}' into '{prof}' -> {target_dir}\n")
+            except Exception as e:
+                self.emit_log("ERROR", f"[IMPORT] Failed: {e}\n")
+            finally:
+                self._restore_in_progress.discard(abs_target)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def rename_profile_ui(self, old_name: str):
+        new_name, ok = QInputDialog.getText(
+            self,
+            "Rename Profile",
+            f"New name for '{old_name}':",
+            text=old_name,
+        )
+        if not ok:
+            return
+        new_name = new_name.strip()
+        if not new_name or new_name == old_name:
+            return
+
+        def _worker():
+            try:
+                if self.storage_backend == "drive":
+                    creds = drive_get_credentials(interactive=True)
+                    service = drive_get_service(creds)
+                    app_id = self._cached_app_folder_id or drive_get_or_create_app_folder(service)
+                    self._cached_app_folder_id = app_id
+                    if not drive_rename_profile_folder(service, app_id, old_name, new_name):
+                        self.emit_log("WARN", f"[RENAME] Could not find Drive profile '{old_name}'.\n")
+                        return
+                else:
+                    old_dir = os.path.join(self.local_backups_root, old_name)
+                    new_dir = os.path.join(self.local_backups_root, new_name)
+                    if not os.path.isdir(old_dir):
+                        self.emit_log("WARN", f"[RENAME] Local profile folder not found: {old_dir}\n")
+                        return
+                    if os.path.exists(new_dir):
+                        self.emit_log("ERROR", f"[RENAME] A profile named '{new_name}' already exists.\n")
+                        return
+                    os.rename(old_dir, new_dir)
+
+                rename_profile_icon(old_name, new_name)
+                rename_launcher(old_name, new_name)
+                rename_profile_meta(old_name, new_name)
+                for k in [k for k in self._profile_icon_cache if k[0] == old_name]:
+                    self._profile_icon_cache.pop(k, None)
+                if self.selected_profile_name == old_name:
+                    self.selected_profile_name = new_name
+                    save_setting(self._settings_path, APP_SETTINGS_SELECTED_PROFILE, new_name)
+                for p, pr in list(self._auto_backup_targets.items()):
+                    if pr == old_name:
+                        self._auto_backup_targets[p] = new_name
+                self.emit_log("SUCCESS", f"[RENAME] Renamed profile '{old_name}' -> '{new_name}'.\n")
+                self._cached_profile_info = None
+                self._sig_trigger_profiles_refresh.emit(False, True)
+                self.sync_library_metadata(silent=True)
+            except Exception as e:
+                self.emit_log("ERROR", f"[RENAME] Failed: {e}\n")
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def sync_library_metadata(self, silent: bool = False):
+        """Sync pinned backups, playtime, and custom covers via SaveFinderBackups/savefinder_meta.json."""
+        meta_filename = "savefinder_meta.json"
+
+        def _worker():
+            try:
+                if self.storage_backend == "drive":
+                    if not _drive_enabled():
+                        return
+                    creds = drive_get_credentials(interactive=not silent)
+                    service = drive_get_service(creds)
+                    app_id = self._cached_app_folder_id or drive_get_or_create_app_folder(service)
+                    self._cached_app_folder_id = app_id
+                    remote_bytes = drive_download_json_bytes(service, app_id, meta_filename)
+                    if remote_bytes:
+                        remote = json.loads(remote_bytes.decode("utf-8"))
+                        merge_remote_meta(remote)
+                        import_custom_covers_bundle(remote.get("custom_covers") or {})
+                    bundle = load_meta()
+                    bundle["custom_covers"] = export_custom_covers_bundle()
+                    payload = json.dumps(bundle, indent=2).encode("utf-8")
+                    drive_upsert_json_file(service, app_id, meta_filename, payload)
+                else:
+                    local_meta_path = os.path.join(self.local_backups_root, meta_filename)
+                    if os.path.isfile(local_meta_path):
+                        with open(local_meta_path, "r", encoding="utf-8") as fh:
+                            remote = json.load(fh)
+                        merge_remote_meta(remote)
+                        import_custom_covers_bundle(remote.get("custom_covers") or {})
+                    bundle = load_meta()
+                    bundle["custom_covers"] = export_custom_covers_bundle()
+                    os.makedirs(self.local_backups_root, exist_ok=True)
+                    with open(local_meta_path, "w", encoding="utf-8") as fh:
+                        json.dump(bundle, fh, indent=2)
+
+                self._profile_icon_cache.clear()
+                self._sig_refresh_badges.emit()
+                if not silent:
+                    self.emit_log("SUCCESS", "[META] Library metadata synced (pins, playtime & custom covers).\n")
+            except (DriveOfflineError, DriveAuthRequiredError):
+                return
+            except Exception as e:
+                if not silent:
+                    self.emit_log("WARN", f"[META] Metadata sync failed: {e}\n")
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def add_profile_ui(self):
         default_name = self._default_backup_profile_name(self.path_entry.text().strip() or None)
@@ -2836,6 +3184,7 @@ class SaveFinderWindow(QMainWindow):
                             keep_file_id=fid,
                             location_id=location_id,
                             keep_count=self.backup_retention_count,
+                            pinned_names=get_pinned_backup_names(),
                             log_callback=_log,
                         )
                     _log(f"[SUCCESS] Backup uploaded to Drive (id={fid}).\n")
@@ -2850,6 +3199,7 @@ class SaveFinderWindow(QMainWindow):
                             keep_path=dest,
                             location_id=location_id,
                             keep_count=self.backup_retention_count,
+                            pinned_names=get_pinned_backup_names(),
                             log_callback=_log,
                         )
                     _log(f"[SUCCESS] Backup saved locally ({dest}).\n")
@@ -3168,7 +3518,10 @@ class SaveFinderWindow(QMainWindow):
         if os.path.abspath(path) in self._restore_in_progress:
             return
         with self._dirty_lock:
+            was_clean = path not in self._dirty_paths
             self._dirty_paths[path] = time.time()
+        if was_clean:
+            self._sig_refresh_badges.emit()
 
     def _sync_watches(self):
         if Observer is None:
@@ -3289,6 +3642,7 @@ class SaveFinderWindow(QMainWindow):
                 now_ts = time.time()
                 self._auto_backup_state[path] = {"latest_mtime": now_ts, "hash": current_hash}
                 self._last_auto_backup_ts[norm_path] = now_ts
+                self._sig_refresh_badges.emit()
                 self._sig_tray_notify.emit("SaveFinder Auto-Backup", f"Backed up {profile_name}")
             else:
                 # Back off 60s when offline so we don't spin every 10s
@@ -3320,8 +3674,14 @@ class SaveFinderWindow(QMainWindow):
         except Exception:
             pass
 
-    def _on_known_game_exited(self, profile_name: str, game_root: str):
-        """Flush any cooldown-deferred auto-backup immediately once a tracked game closes."""
+    def _on_known_game_exited(self, profile_name: str, game_root: str, elapsed_seconds: float = 0.0):
+        """Record playtime and flush any cooldown-deferred auto-backup immediately on game exit."""
+        if elapsed_seconds >= 5.0:
+            try:
+                record_playtime(profile_name, elapsed_seconds)
+                self._sig_refresh_badges.emit()
+            except Exception:
+                pass
         if not self._auto_backup_enabled:
             return
         # Short 2s delay so the game finishes flushing its final autosave to disk

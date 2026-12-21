@@ -18,7 +18,21 @@ from save_finder.game_detector import (
     seed_initial_exclusions_if_needed,
 )
 import save_finder.game_icons as game_icons
+import save_finder.profile_meta as profile_meta
+from save_finder.profile_meta import (
+    format_playtime,
+    get_backup_pin_note,
+    get_pinned_backup_names,
+    get_playtime_info,
+    is_backup_pinned,
+    merge_remote_meta,
+    pin_backup,
+    record_playtime,
+    rename_profile_meta,
+    unpin_backup,
+)
 from save_finder.game_icons import (
+    _strip_steam_news_markup,
     build_steam_store_uri,
     clean_profile_name_for_search,
     get_cached_steam_appid,
@@ -642,6 +656,62 @@ class TestSaveFinderCore(unittest.TestCase):
             finally:
                 game_icons._index_path = orig_index
                 game_icons.search_steam_covers = orig_search
+
+    def test_profile_meta_pins_playtime_and_retention(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            orig_meta_fn = profile_meta._meta_path
+            profile_meta._meta_path = lambda: os.path.join(tmp, "profile_meta.json")
+            try:
+                pin_name = "SaveGames_20261210-100001__sha256_111111111111__path_aaaaaaaaaaaa.zip"
+                self.assertFalse(is_backup_pinned(pin_name))
+                pin_backup(pin_name, "Before final boss")
+                self.assertTrue(is_backup_pinned(pin_name))
+                self.assertEqual(get_backup_pin_note(pin_name), "Before final boss")
+
+                # Pinned backup survives Keep last 1 Drive retention cleanup
+                pages = {
+                    None: {
+                        "files": [
+                            {"id": "f_pin", "name": pin_name, "modifiedTime": "2026-12-10T10:00:01Z"},
+                            {"id": "f_old", "name": "SaveGames_20261210-100002__sha256_222222222222__path_aaaaaaaaaaaa.zip", "modifiedTime": "2026-12-10T10:00:02Z"},
+                            {"id": "f_new", "name": "SaveGames_20261210-100003__sha256_333333333333__path_aaaaaaaaaaaa.zip", "modifiedTime": "2026-12-10T10:00:03Z"},
+                        ]
+                    }
+                }
+                svc = _FakeDriveService(pages)
+                drive_cleanup_old_backups(
+                    svc,
+                    "prof1",
+                    save_root="SaveGames",
+                    keep_file_id="f_new",
+                    location_id="aaaaaaaaaaaa",
+                    keep_count=1,
+                    pinned_names=get_pinned_backup_names(),
+                )
+                self.assertEqual(svc._files.deleted_ids, ["f_old"])
+
+                unpin_backup(pin_name)
+                self.assertFalse(is_backup_pinned(pin_name))
+
+                # Playtime tracking + formatting + rename + remote merge
+                record_playtime("Grounded.2.v0.4", 3900.0, ended_at=1700000000.0)
+                self.assertEqual(format_playtime(get_playtime_info("Grounded.2.v0.4")["seconds"]), "1h 5m")
+                rename_profile_meta("Grounded.2.v0.4", "Grounded 2")
+                self.assertEqual(get_playtime_info("Grounded 2")["seconds"], 3900.0)
+
+                merged = merge_remote_meta({
+                    "pinned_backups": {"remote.zip": "100%"},
+                    "playtime": {"grounded2": {"seconds": 7200.0, "last_played": 1700005000.0}},
+                })
+                self.assertIn("remote.zip", merged["pinned_backups"])
+                self.assertEqual(merged["playtime"]["grounded2"]["seconds"], 7200.0)
+            finally:
+                profile_meta._meta_path = orig_meta_fn
+
+        self.assertEqual(
+            _strip_steam_news_markup("[h1]Patch 1.2[/h1] [img]http://x/y.png[/img] <b>Fixed crash</b>!"),
+            "Patch 1.2 Fixed crash !",
+        )
 
 
 if __name__ == "__main__":
