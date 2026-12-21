@@ -1,6 +1,7 @@
 """Lightweight dialog displaying recent Steam patch notes / news for a game."""
 from __future__ import annotations
 
+import os
 import threading
 import webbrowser
 from datetime import datetime
@@ -121,9 +122,10 @@ class PatchNotesDialog(QDialog):
             url = entry.get("url") or ""
             if url:
                 btn_row = QHBoxLayout()
-                btn_open = QPushButton("Read Full Post")
+                btn_open = QPushButton("Read Full Post in Steam")
                 btn_open.setObjectName("SmallBtn")
-                btn_open.clicked.connect(lambda _c=False, u=url: webbrowser.open(u))
+                btn_open.setIcon(svg_icon("steam", 12))
+                btn_open.clicked.connect(lambda _c=False, u=url: self._open_in_steam(u))
                 btn_row.addWidget(btn_open)
                 btn_row.addStretch()
                 lay.addLayout(btn_row)
@@ -131,3 +133,14 @@ class PatchNotesDialog(QDialog):
             self.items_layout.addWidget(card)
 
         self.items_layout.addStretch()
+
+    @staticmethod
+    def _open_in_steam(url: str):
+        uri = url if url.lower().startswith("steam://") else f"steam://openurl/{url}"
+        try:
+            if os.name == "nt":
+                os.startfile(uri)  # type: ignore[attr-defined]
+            else:
+                webbrowser.open(uri)
+        except Exception:
+            webbrowser.open(url)
