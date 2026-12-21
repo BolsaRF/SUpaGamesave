@@ -120,6 +120,15 @@ _SVGS: dict[str, str] = {
       <polygon points="6 4 20 12 6 20 6 4"/>
     </svg>
     """,
+    "steam": """
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#c8cdd6" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="12" cy="12" r="9.5"/>
+      <circle cx="15" cy="9.5" r="2.7"/>
+      <circle cx="8.8" cy="15.2" r="1.8"/>
+      <line x1="10.2" y1="14.1" x2="13.2" y2="11.4"/>
+      <line x1="3.1" y1="12.6" x2="7.2" y2="14.4"/>
+    </svg>
+    """,
 }
 
 

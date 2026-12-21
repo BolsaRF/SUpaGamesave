@@ -95,9 +95,12 @@ from save_finder.hashing import (
 )
 from save_finder.game_detector import GameSessionTracker, seed_initial_exclusions_if_needed
 from save_finder.game_icons import (
+    build_steam_store_uri,
     fetch_profile_icon,
     get_cached_icon_path,
+    get_cached_steam_appid,
     normalize_game_match_key,
+    resolve_steam_appid,
     set_custom_profile_icon,
     strip_game_version_tags,
 )
@@ -2020,6 +2023,7 @@ class SaveFinderWindow(QMainWindow):
         act_restore = menu.addAction(svg_icon("restore", 14), "Restore Latest")
         act_open_save = menu.addAction(svg_icon("folder", 14), "Open Save Folder")
         act_open_prof = menu.addAction(svg_icon("folder", 14), "Open Profile in Storage")
+        act_steam = menu.addAction(svg_icon("steam", 14), "Open Steam Page")
         menu.addSeparator()
         act_icon = menu.addAction(svg_icon("settings", 14), "Change Cover...")
         act_set_exe = menu.addAction(svg_icon("folder", 14), "Set Game Executable...")
@@ -2041,12 +2045,45 @@ class SaveFinderWindow(QMainWindow):
                 self._append_log("WARN", f"[WARN] No local save folder known yet for '{profile_name}'.\n")
         elif chosen == act_open_prof:
             self._open_selected_profile_folder()
+        elif chosen == act_steam:
+            self.open_steam_page(profile_name)
         elif chosen == act_icon:
             self._set_custom_icon_for_profile(profile_name)
         elif chosen == act_set_exe:
             self._set_game_executable_for_profile(profile_name)
         elif chosen == act_delete:
             self.delete_selected_profile_ui()
+
+    def open_steam_page(self, profile_name: str):
+        """Open the game's Steam store page directly in the Steam desktop app."""
+        def _launch_uri(uri: str):
+            try:
+                if os.name == "nt":
+                    os.startfile(uri)  # type: ignore[attr-defined]
+                else:
+                    webbrowser.open(uri)
+            except Exception as e:
+                self.emit_log("ERROR", f"[STEAM] Could not open Steam page for '{profile_name}': {e}\n")
+
+        cached_id = get_cached_steam_appid(profile_name)
+        if cached_id:
+            uri = build_steam_store_uri(profile_name, cached_id)
+            _launch_uri(uri)
+            self._append_log("INFO", f"[STEAM] Opened Steam page for '{profile_name}' (AppID {cached_id}).\n")
+            return
+
+        self._append_log("INFO", f"[STEAM] Looking up Steam page for '{profile_name}'...\n")
+
+        def _worker():
+            app_id = resolve_steam_appid(profile_name)
+            uri = build_steam_store_uri(profile_name, app_id)
+            _launch_uri(uri)
+            if app_id:
+                self.emit_log("INFO", f"[STEAM] Opened Steam page for '{profile_name}' (AppID {app_id}).\n")
+            else:
+                self.emit_log("WARN", f"[STEAM] No exact Steam match found for '{profile_name}'; opened Steam search.\n")
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def play_selected_profile(self):
         if not self.selected_profile_name:

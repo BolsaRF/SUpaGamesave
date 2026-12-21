@@ -17,9 +17,13 @@ from save_finder.game_detector import (
     save_excluded_entries,
     seed_initial_exclusions_if_needed,
 )
+import save_finder.game_icons as game_icons
 from save_finder.game_icons import (
+    build_steam_store_uri,
     clean_profile_name_for_search,
+    get_cached_steam_appid,
     normalize_game_match_key,
+    resolve_steam_appid,
     strip_game_version_tags,
 )
 import save_finder.game_launchers as game_launchers
@@ -617,6 +621,27 @@ class TestSaveFinderCore(unittest.TestCase):
         # 'exit' mode waits until force_exit=True
         self.assertFalse(should_flush_dirty_path(now=9999, last_dirty_ts=100, last_backup_ts=0, debounce_s=10, cooldown_mode="exit"))
         self.assertTrue(should_flush_dirty_path(now=102, last_dirty_ts=100, last_backup_ts=100, debounce_s=10, cooldown_mode="exit", force_exit=True))
+
+    def test_steam_store_page_uri_and_appid_cache(self):
+        self.assertEqual(build_steam_store_uri("Hades", "1145360"), "steam://store/1145360")
+        self.assertEqual(
+            build_steam_store_uri("Grounded.2.v0.4.2.1.Early.Access", None),
+            "steam://openurl/https://store.steampowered.com/search/?term=Grounded+2",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            orig_index = game_icons._index_path
+            orig_search = game_icons.search_steam_covers
+            game_icons._index_path = lambda: os.path.join(tmp, "index.json")
+            game_icons.search_steam_covers = lambda query, timeout=5, max_results=1: [
+                {"id": "3259780", "name": "FINAL FANTASY RESONANCE"}
+            ]
+            try:
+                self.assertIsNone(get_cached_steam_appid("FINAL FANTASY RESONANCE"))
+                self.assertEqual(resolve_steam_appid("FINAL FANTASY RESONANCE"), "3259780")
+                self.assertEqual(get_cached_steam_appid("FINAL FANTASY RESONANCE"), "3259780")
+            finally:
+                game_icons._index_path = orig_index
+                game_icons.search_steam_covers = orig_search
 
 
 if __name__ == "__main__":

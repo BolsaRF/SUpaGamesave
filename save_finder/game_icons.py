@@ -164,7 +164,11 @@ def set_custom_profile_icon(profile_name: str, source_image_path: str) -> str:
     shutil.copy2(source_image_path, dest)
 
     index = _load_index()
-    index[key] = {"custom": True, "quality": "custom", "file": fname, "ts": time.time()}
+    existing_appid = index.get(key, {}).get("appid") if isinstance(index.get(key), dict) else None
+    new_entry = {"custom": True, "quality": "custom", "file": fname, "ts": time.time()}
+    if existing_appid:
+        new_entry["appid"] = existing_appid
+    index[key] = new_entry
     _save_index(index)
     return dest
 
@@ -187,9 +191,62 @@ def save_custom_profile_icon_bytes(profile_name: str, img_bytes: bytes, ext: str
         fh.write(img_bytes)
 
     index = _load_index()
-    index[key] = {"custom": True, "quality": "custom", "file": fname, "ts": time.time()}
+    existing_appid = index.get(key, {}).get("appid") if isinstance(index.get(key), dict) else None
+    new_entry = {"custom": True, "quality": "custom", "file": fname, "ts": time.time()}
+    if existing_appid:
+        new_entry["appid"] = existing_appid
+    index[key] = new_entry
     _save_index(index)
     return dest
+
+
+def get_cached_steam_appid(profile_name: str) -> str | None:
+    """Return cached Steam AppID string for profile_name, if known."""
+    key = _norm_key(profile_name)
+    if not key:
+        return None
+    entry = _load_index().get(key)
+    if not isinstance(entry, dict):
+        return None
+    raw = str(entry.get("appid") or "").strip()
+    return raw if raw.isdigit() else None
+
+
+def resolve_steam_appid(profile_name: str, timeout: int = 5) -> str | None:
+    """Return cached Steam AppID or query Steam storesearch and cache the match."""
+    cached = get_cached_steam_appid(profile_name)
+    if cached:
+        return cached
+    key = _norm_key(profile_name)
+    query = clean_profile_name_for_search(profile_name)
+    if not key or not query:
+        return None
+    try:
+        items = search_steam_covers(query, timeout=timeout, max_results=1)
+        if not items:
+            return None
+        app_id = str(items[0].get("id") or "").strip()
+        if not app_id.isdigit():
+            return None
+        index = _load_index()
+        cur = index.get(key) if isinstance(index.get(key), dict) else {}
+        cur = dict(cur)
+        cur["appid"] = app_id
+        index[key] = cur
+        _save_index(index)
+        return app_id
+    except Exception:
+        return None
+
+
+def build_steam_store_uri(profile_name: str, app_id: str | None = None) -> str:
+    """Build a steam:// URI that opens the Steam desktop app directly to the game page."""
+    clean_id = str(app_id or "").strip()
+    if clean_id.isdigit():
+        return f"steam://store/{clean_id}"
+    query = clean_profile_name_for_search(profile_name) or (profile_name or "").strip()
+    search_url = "https://store.steampowered.com/search/?term=" + urllib.parse.quote_plus(query)
+    return f"steam://openurl/{search_url}"
 
 
 def search_steam_covers(query: str, timeout: int = 6, max_results: int = 8) -> list[dict]:
