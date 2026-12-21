@@ -275,6 +275,23 @@ def _strip_steam_news_markup(text: str, max_len: int = 260) -> str:
     return s
 
 
+def resolve_steam_news_url(url: str, timeout: int = 5) -> str:
+    """Resolve Steam's steamstore-a.akamaihd.net redirect to the real
+    steamcommunity.com/games/<appid>/announcements/detail/<gid> URL so
+    steam://openurl/ loads the real post natively inside Steam."""
+    raw = str(url or "").strip()
+    if "steamstore-a.akamaihd.net/news/externalpost/" not in raw:
+        return raw
+    try:
+        req = urllib.request.Request(raw, method="HEAD", headers={"User-Agent": "SaveFinder/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.url:
+                return str(resp.url)
+    except Exception:
+        pass
+    return raw
+
+
 def fetch_steam_news(app_id: str, count: int = 6, timeout: int = 6) -> list[dict]:
     """Fetch recent official news / patch notes for a Steam AppID via Steam's free public API."""
     clean_id = str(app_id or "").strip()
@@ -297,23 +314,10 @@ def fetch_steam_news(app_id: str, count: int = 6, timeout: int = 6) -> list[dict
 
     out: list[dict] = []
     for it in raw_items:
-        gid = str(it.get("gid") or "").strip()
-        raw_url = str(it.get("url") or "").strip()
-        feedname = str(it.get("feedname") or "").strip()
-        # Use store.steampowered.com/news/app/<id>/view/<gid> instead of Steam's
-        # steamstore-a.akamaihd.net redirect URL so steam://openurl/ opens natively
-        # inside the Steam desktop app rather than bouncing to the external browser.
-        if gid.isdigit() and feedname == "steam_community_announcements":
-            final_url = f"https://store.steampowered.com/news/app/{clean_id}/view/{gid}"
-        elif "steamstore-a.akamaihd.net/news/externalpost/steam_community_announcements/" in raw_url:
-            tail_id = raw_url.rstrip("/").split("/")[-1]
-            final_url = f"https://store.steampowered.com/news/app/{clean_id}/view/{tail_id}" if tail_id.isdigit() else raw_url
-        else:
-            final_url = raw_url
         out.append(
             {
                 "title": str(it.get("title") or "").strip(),
-                "url": final_url,
+                "url": str(it.get("url") or "").strip(),
                 "date": int(it.get("date") or 0),
                 "feedlabel": str(it.get("feedlabel") or "").strip(),
                 "summary": _strip_steam_news_markup(it.get("contents") or ""),

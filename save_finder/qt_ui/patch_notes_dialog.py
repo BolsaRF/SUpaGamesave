@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..game_icons import fetch_steam_news, resolve_steam_appid
+from ..game_icons import fetch_steam_news, resolve_steam_appid, resolve_steam_news_url
 from .theme import svg_icon
 
 
@@ -136,11 +136,15 @@ class PatchNotesDialog(QDialog):
 
     @staticmethod
     def _open_in_steam(url: str):
-        uri = url if url.lower().startswith("steam://") else f"steam://openurl/{url}"
-        try:
-            if os.name == "nt":
-                os.startfile(uri)  # type: ignore[attr-defined]
-            else:
-                webbrowser.open(uri)
-        except Exception:
-            webbrowser.open(url)
+        def _worker():
+            resolved = resolve_steam_news_url(url)
+            uri = resolved if resolved.lower().startswith("steam://") else f"steam://openurl/{resolved}"
+            try:
+                if os.name == "nt":
+                    os.startfile(uri)  # type: ignore[attr-defined]
+                else:
+                    webbrowser.open(uri)
+            except Exception:
+                webbrowser.open(resolved)
+
+        threading.Thread(target=_worker, daemon=True).start()
