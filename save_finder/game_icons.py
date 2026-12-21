@@ -276,24 +276,44 @@ def _strip_steam_news_markup(text: str, max_len: int = 260) -> str:
 
 
 def fetch_steam_news(app_id: str, count: int = 6, timeout: int = 6) -> list[dict]:
-    """Fetch recent news / patch notes for a Steam AppID via Steam's free public API."""
+    """Fetch recent official news / patch notes for a Steam AppID via Steam's free public API."""
     clean_id = str(app_id or "").strip()
     if not clean_id.isdigit():
         return []
-    url = (
-        "https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/?"
-        + urllib.parse.urlencode({"appid": clean_id, "count": int(count), "maxlength": 400, "format": "json"})
-    )
-    req = urllib.request.Request(url, headers={"User-Agent": "SaveFinder/1.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8", errors="replace"))
-    raw_items = (data.get("appnews") or {}).get("newsitems") or []
+
+    def _query(official_only: bool) -> list[dict]:
+        params = {"appid": clean_id, "count": int(count), "maxlength": 400, "format": "json"}
+        if official_only:
+            params["feeds"] = "steam_community_announcements"
+        url = "https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/?" + urllib.parse.urlencode(params)
+        req = urllib.request.Request(url, headers={"User-Agent": "SaveFinder/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        return (data.get("appnews") or {}).get("newsitems") or []
+
+    raw_items = _query(official_only=True)
+    if not raw_items:
+        raw_items = _query(official_only=False)
+
     out: list[dict] = []
     for it in raw_items:
+        gid = str(it.get("gid") or "").strip()
+        raw_url = str(it.get("url") or "").strip()
+        feedname = str(it.get("feedname") or "").strip()
+        # Use store.steampowered.com/news/app/<id>/view/<gid> instead of Steam's
+        # steamstore-a.akamaihd.net redirect URL so steam://openurl/ opens natively
+        # inside the Steam desktop app rather than bouncing to the external browser.
+        if gid.isdigit() and feedname == "steam_community_announcements":
+            final_url = f"https://store.steampowered.com/news/app/{clean_id}/view/{gid}"
+        elif "steamstore-a.akamaihd.net/news/externalpost/steam_community_announcements/" in raw_url:
+            tail_id = raw_url.rstrip("/").split("/")[-1]
+            final_url = f"https://store.steampowered.com/news/app/{clean_id}/view/{tail_id}" if tail_id.isdigit() else raw_url
+        else:
+            final_url = raw_url
         out.append(
             {
                 "title": str(it.get("title") or "").strip(),
-                "url": str(it.get("url") or "").strip(),
+                "url": final_url,
                 "date": int(it.get("date") or 0),
                 "feedlabel": str(it.get("feedlabel") or "").strip(),
                 "summary": _strip_steam_news_markup(it.get("contents") or ""),
